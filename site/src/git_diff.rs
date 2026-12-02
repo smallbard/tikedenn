@@ -9,7 +9,7 @@ use crate::diff_jobs::{self, Progress, Registry, Stage};
 use crate::highlight;
 use crate::quality::{self, QualityReport};
 use crate::sast;
-use crate::board::{fetch_one_task, is_safe_branch, TaskRow};
+use crate::board::{fetch_task_with_token, is_safe_branch, TaskRow};
 use crate::projects::{fetch_url, is_https_url, is_safe_repo_url};
 use crate::web::{render, AppResult};
 use crate::AppState;
@@ -813,7 +813,7 @@ pub async fn task_diff_page(
     Query(q): Query<DiffQuery>,
 ) -> AppResult {
     // Connexion rendue au pool avant le clone (qui peut durer).
-    let task = fetch_one_task(&*state.conn()?, user.id, id)?;
+    let task = fetch_task_with_token(&*state.conn()?, user.id, id)?;
     let page = |task: TaskRow, result: Result<BranchDiff, DiffError>| -> Response {
         let (status, base, head_sha, files, quality, error) = match result {
             Ok(d) => (StatusCode::OK, d.base, d.head, d.files, Some(d.quality), None),
@@ -867,7 +867,7 @@ pub async fn start_diff_job(
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<i64>,
 ) -> AppResult {
-    let task = fetch_one_task(&*state.conn()?, user.id, id)?;
+    let task = fetch_task_with_token(&*state.conn()?, user.id, id)?;
     let Ok(params) = diff_params(&task) else {
         return Ok(Json(json!({ "job": null })).into_response());
     };

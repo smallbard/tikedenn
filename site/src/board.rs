@@ -185,22 +185,46 @@ fn join_ids(ids: &[i64], sep: &str) -> String {
 pub struct Column {
     pub status: &'static Status,
     pub tasks: Vec<TaskRow>,
+    /// Tâches de l'état non affichées (colonne done limitée, `DONE_LIMIT`).
+    pub hidden: usize,
 }
 
-/// Colonnes communes à `fetch_tasks` et `fetch_one_task` (lues par `task_from_row`).
-/// ?1 = user_id : le token (col 6) vient de `project_tokens`, c'est le token
-/// de l'utilisateur courant pour le projet de la tâche.
-fn task_select() -> String {
+impl Column {
+    /// Nombre total de tâches dans l'état, affichées ou non.
+    pub fn total(&self) -> usize {
+        self.tasks.len() + self.hidden
+    }
+
+    /// Colonne done plus longue que ce qu'en montre le tableau par défaut.
+    pub fn over_done_limit(&self) -> bool {
+        self.status.value == "done" && self.total() as i64 > DONE_LIMIT
+    }
+}
+
+/// Tâches affichées par défaut dans la colonne done (les plus récemment
+/// terminées) ; `?done=all` les affiche toutes.
+pub const DONE_LIMIT: i64 = 30;
+
+/// Colonnes communes à `fetch_tasks` et `find_task` (lues par `task_from_row`).
+/// Le token git n'est pas chargé (voir `fetch_task_with_token`). Avec
+/// `full = false` (cartes, listes), la description n'est lue que jusqu'au
+/// texte de l'aperçu : ses 141 premiers caractères après les blancs initiaux
+/// (`first_line_preview` en garde au plus 140, le 141e signale la coupure).
+fn task_select(full: bool) -> String {
+    let description = if full {
+        "t.description"
+    } else {
+        "substr(ltrim(t.description, char(9, 10, 13, 32)), 1, 141)"
+    };
     format!(
-        "SELECT t.id, p.id, p.name, p.git_repo, p.default_branch, p.publish_name, COALESCE(pt.token, ''),
-                t.status, t.priority, t.branch, t.title, t.description, t.acceptance,
+        "SELECT t.id, p.id, p.name, p.git_repo, p.default_branch, p.publish_name, p.agent,
+                t.status, t.priority, t.branch, t.title, {description}, t.acceptance,
                 t.claimed_by, t.claimed_until, {CLAIM_ACTIVE_SQL},
                 (SELECT group_concat(depends_on) FROM task_deps WHERE task_id = t.id),
                 (SELECT group_concat(d.depends_on) FROM task_deps d JOIN tasks o ON o.id = d.depends_on
                  WHERE d.task_id = t.id AND o.status != 'done'),
-                u.username, t.created_at, t.updated_at, p.agent, {STATE_SEQ_SQL}, t.approved_sha
+                u.username, t.created_at, t.updated_at, {STATE_SEQ_SQL}, t.approved_sha
          FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
-         LEFT JOIN project_tokens pt ON pt.project_id = p.id AND pt.user_id = ?1
          LEFT JOIN users u ON u.id = t.user_id"
     )
 }
@@ -216,8 +240,9 @@ fn parse_id_list(s: Option<String>) -> Vec<i64> {
     ids
 }
 
-/// Construit une `TaskRow` (sans fichiers ni journal) depuis une ligne de `task_select`.
-fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
+/// Construit une `TaskRow` (sans fichiers ni journal) depuis une ligne de
+/// `task_select(full)` ; sans `full`, seul l'aperçu de la description est rempli.
+fn task_from_row(r: &rusqlite::Row, full: bool) -> rusqlite::Result<TaskRow> {
     let project = match r.get::<_, Option<i64>>(1)? {
         Some(id) => Some(ProjectRow {
             id,
@@ -225,8 +250,8 @@ fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
             git_repo: r.get(3)?,
             default_branch: r.get(4)?,
             publish_name: r.get(5)?,
-            token: r.get(6)?,
-            agent: r.get(21)?,
+            token: String::new(),
+            agent: r.get(6)?,
         }),
         None => None,
     };
@@ -237,10 +262,10 @@ fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         status: r.get(7)?,
         priority: r.get(8)?,
         branch: r.get(9)?,
-        approved_sha: r.get(23)?,
+        approved_sha: r.get(22)?,
         title: r.get(10)?,
         description_preview: first_line_preview(&description),
-        description,
+        description: if full { description } else { String::new() },
         acceptance: r.get(12)?,
         claimed_by: r.get(13)?,
         claimed_until: r.get(14)?,
@@ -252,7 +277,7 @@ fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         updated_at: r.get(20)?,
         files: vec![],
         log: vec![],
-        state_seq: r.get(22)?,
+        state_seq: r.get(21)?,
         eff_priority: r.get(8)?,
         inherited_from: None,
         rank: 0,
@@ -277,22 +302,36 @@ fn first_line_preview(description: &str) -> String {
 pub struct TaskFilter<'a> {
     pub project_id: Option<i64>,
     pub status: Option<&'a str>,
+    /// Ne garder que les N tâches done les plus récemment terminées.
+    pub done_limit: Option<i64>,
 }
 
-/// Tâches du tableau (sans leurs fichiers), par état puis dans l'ordre de
-/// leur colonne (`order_tasks`). `user_id` ne sert qu'à charger le token git
-/// de l'utilisateur courant.
-pub fn fetch_tasks(conn: &Connection, user_id: i64, f: &TaskFilter) -> rusqlite::Result<Vec<TaskRow>> {
+/// Tâches du tableau (sans leurs fichiers, description réduite à l'aperçu),
+/// par état puis dans l'ordre de leur colonne (`order_tasks`).
+pub fn fetch_tasks(conn: &Connection, f: &TaskFilter) -> rusqlite::Result<Vec<TaskRow>> {
     let sql = format!(
-        "{} WHERE (?2 IS NULL OR t.project_id = ?2) AND (?3 IS NULL OR t.status = ?3)",
-        task_select()
+        "{} WHERE (?1 IS NULL OR t.project_id = ?1) AND (?2 IS NULL OR t.status = ?2)
+           AND (?3 IS NULL OR t.status != 'done' OR t.id IN (
+                SELECT t.id FROM tasks t
+                WHERE t.status = 'done' AND (?1 IS NULL OR t.project_id = ?1)
+                ORDER BY {STATE_SEQ_SQL} DESC, t.id DESC LIMIT ?3))",
+        task_select(false)
     );
     let mut tasks = conn
         .prepare(&sql)?
-        .query_map(rusqlite::params![user_id, f.project_id, f.status], task_from_row)?
+        .query_map(rusqlite::params![f.project_id, f.status, f.done_limit], |r| task_from_row(r, false))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     order_tasks(conn, &mut tasks)?;
     Ok(tasks)
+}
+
+/// Nombre de tâches done (filtre projet éventuel).
+fn count_done(conn: &Connection, project_id: Option<i64>) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND (?1 IS NULL OR project_id = ?1)",
+        [project_id],
+        |r| r.get(0),
+    )
 }
 
 /// Trie les tâches par état, puis dans chaque colonne :
@@ -367,12 +406,10 @@ fn fetch_files(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<FileRow>
 }
 
 /// Une tâche avec ses fichiers et son journal ; `None` si elle n'existe pas.
-pub fn find_task(conn: &Connection, user_id: i64, id: i64) -> rusqlite::Result<Option<TaskRow>> {
-    let sql = format!("{} WHERE t.id = ?2", task_select());
-    let Some(mut task) = conn
-        .query_row(&sql, rusqlite::params![user_id, id], task_from_row)
-        .optional()?
-    else {
+/// Sans token git (voir `fetch_task_with_token`).
+pub fn find_task(conn: &Connection, id: i64) -> rusqlite::Result<Option<TaskRow>> {
+    let sql = format!("{} WHERE t.id = ?1", task_select(true));
+    let Some(mut task) = conn.query_row(&sql, [id], |r| task_from_row(r, true)).optional()? else {
         return Ok(None);
     };
     task.files = fetch_files(conn, task.id)?;
@@ -381,8 +418,18 @@ pub fn find_task(conn: &Connection, user_id: i64, id: i64) -> rusqlite::Result<O
 }
 
 /// Comme `find_task`, avec un 404 si la tâche n'existe pas.
-pub fn fetch_one_task(conn: &Connection, user_id: i64, id: i64) -> AppResult<TaskRow> {
-    find_task(conn, user_id, id)?.ok_or(AppError::not_found("Task not found."))
+pub fn fetch_one_task(conn: &Connection, id: i64) -> AppResult<TaskRow> {
+    find_task(conn, id)?.ok_or(AppError::not_found("Task not found."))
+}
+
+/// Comme `fetch_one_task`, avec le token git de l'utilisateur pour le projet
+/// de la tâche (clone d'un dépôt privé : diff, tête de branche).
+pub fn fetch_task_with_token(conn: &Connection, user_id: i64, id: i64) -> AppResult<TaskRow> {
+    let mut task = fetch_one_task(conn, id)?;
+    if let Some(p) = task.project.as_mut() {
+        p.token = crate::projects::user_token(conn, p.id, user_id)?;
+    }
+    Ok(task)
 }
 
 /// Projet à enregistrer pour l'id reçu du formulaire : `Some(None)` pour
@@ -470,13 +517,17 @@ pub fn save_deps(conn: &Connection, task_id: i64, deps: &[i64]) -> rusqlite::Res
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 pub struct DashboardTemplate {
-    pub user: Option<CurrentUser>,
     pub projects: Vec<ProjectRow>,
-    /// Id du projet de filtre sélectionné (0 = tous).
-    pub selected_project: i64,
-    pub columns: Vec<Column>,
-    /// Agents suspendus depuis le tableau (bandeau et bouton).
-    pub suspension: Option<workflow::Suspension>,
+    /// Le tableau, inclus par le gabarit (`board_frag.html`) : ses champs
+    /// sont accessibles directement via `Deref`.
+    pub board: BoardTemplate,
+}
+
+impl std::ops::Deref for DashboardTemplate {
+    type Target = BoardTemplate;
+    fn deref(&self) -> &BoardTemplate {
+        &self.board
+    }
 }
 
 /// Le tableau seul (rafraîchissement périodique htmx).
@@ -485,9 +536,13 @@ pub struct DashboardTemplate {
 pub struct BoardTemplate {
     /// Pour le jeton CSRF des formulaires du fragment.
     pub user: Option<CurrentUser>,
+    /// Id du projet de filtre sélectionné (0 = tous).
     pub selected_project: i64,
     pub columns: Vec<Column>,
+    /// Agents suspendus depuis le tableau (bandeau et bouton).
     pub suspension: Option<workflow::Suspension>,
+    /// Colonne done complète (`?done=all`), préservée au rafraîchissement.
+    pub all_done: bool,
 }
 
 #[derive(Template)]
@@ -522,6 +577,8 @@ pub struct BoardQuery {
     /// Filtre par projet : tolère « project= » (vide, via « All projects ») → None.
     #[serde(default, deserialize_with = "deserialize_opt_i64")]
     project: Option<i64>,
+    /// « all » : toute la colonne done (sinon les `DONE_LIMIT` dernières).
+    done: Option<String>,
     /// Message d'erreur à réafficher (pages de création / d'édition).
     error: Option<String>,
 }
@@ -540,21 +597,45 @@ where
     }
 }
 
-/// Colonnes du tableau (filtre projet appliqué s'il existe).
-fn board_columns(conn: &Connection, user_id: i64, projects: &[ProjectRow], selected: i64) -> rusqlite::Result<Vec<Column>> {
-    let filter = TaskFilter {
-        project_id: projects.iter().any(|p| p.id == selected).then_some(selected),
-        status: None,
+impl BoardQuery {
+    fn all_done(&self) -> bool {
+        self.done.as_deref() == Some("all")
+    }
+}
+
+/// Colonnes du tableau (filtre projet appliqué s'il existe) ; la colonne
+/// done est limitée aux `DONE_LIMIT` dernières tâches sauf avec `all_done`.
+fn board_columns(conn: &Connection, projects: &[ProjectRow], selected: i64, all_done: bool) -> rusqlite::Result<Vec<Column>> {
+    let project_id = projects.iter().any(|p| p.id == selected).then_some(selected);
+    let filter = TaskFilter { project_id, status: None, done_limit: (!all_done).then_some(DONE_LIMIT) };
+    let mut tasks = fetch_tasks(conn, &filter)?;
+    let mut columns = Vec::with_capacity(STATUSES.len());
+    for status in &STATUSES {
+        let (col, rest): (Vec<_>, Vec<_>) = tasks.drain(..).partition(|t| t.status == status.value);
+        tasks = rest;
+        let hidden = match filter.done_limit {
+            Some(_) if status.value == "done" => count_done(conn, project_id)?.saturating_sub(col.len()),
+            _ => 0,
+        };
+        columns.push(Column { status, tasks: col, hidden });
+    }
+    Ok(columns)
+}
+
+/// Projets visibles et tableau (filtre projet, colonne done limitée ou
+/// complète) : partagé par la page et son fragment rafraîchi.
+fn load_board(state: &AppState, user: CurrentUser, q: &BoardQuery) -> AppResult<(Vec<ProjectRow>, BoardTemplate)> {
+    let selected = q.project.unwrap_or(0);
+    let conn = state.conn()?;
+    let projects = fetch_projects(&conn, user.id)?;
+    let board = BoardTemplate {
+        columns: board_columns(&conn, &projects, selected, q.all_done())?,
+        suspension: workflow::suspension(&conn)?,
+        user: Some(user),
+        selected_project: selected,
+        all_done: q.all_done(),
     };
-    let mut tasks = fetch_tasks(conn, user_id, &filter)?;
-    Ok(STATUSES
-        .iter()
-        .map(|status| {
-            let (col, rest) = tasks.drain(..).partition(|t| t.status == status.value);
-            tasks = rest;
-            Column { status, tasks: col }
-        })
-        .collect())
+    Ok((projects, board))
 }
 
 /// Tableau de bord : le kanban, filtrable par projet.
@@ -563,17 +644,8 @@ pub async fn dashboard(
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<BoardQuery>,
 ) -> AppResult {
-    let selected = q.project.unwrap_or(0);
-    let conn = state.conn()?;
-    let projects = fetch_projects(&conn, user.id)?;
-    let columns = board_columns(&conn, user.id, &projects, selected)?;
-    Ok(render(&DashboardTemplate {
-        user: Some(user),
-        projects,
-        selected_project: selected,
-        columns,
-        suspension: workflow::suspension(&conn)?,
-    }))
+    let (projects, board) = load_board(&state, user, &q)?;
+    Ok(render(&DashboardTemplate { projects, board }))
 }
 
 /// Fragment du tableau, rechargé périodiquement par htmx (suivi en direct
@@ -583,11 +655,8 @@ pub async fn board_fragment(
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<BoardQuery>,
 ) -> AppResult {
-    let selected = q.project.unwrap_or(0);
-    let conn = state.conn()?;
-    let projects = fetch_projects(&conn, user.id)?;
-    let columns = board_columns(&conn, user.id, &projects, selected)?;
-    Ok(render(&BoardTemplate { user: Some(user), selected_project: selected, columns, suspension: workflow::suspension(&conn)? }))
+    let (_, board) = load_board(&state, user, &q)?;
+    Ok(render(&board))
 }
 
 /// Page de création d'une tâche (formulaire sur sa propre page).
@@ -615,7 +684,7 @@ pub async fn edit_task_page(
     Query(q): Query<BoardQuery>,
 ) -> AppResult {
     let conn = state.conn()?;
-    let task = fetch_one_task(&conn, user.id, id)?;
+    let task = fetch_one_task(&conn, id)?;
     let projects = fetch_projects(&conn, user.id)?;
     Ok(render(&TaskEditTemplate {
         user: Some(user),
@@ -1222,5 +1291,82 @@ mod tests {
         assert_eq!(save(&conn, &f), Ok(()));
         assert_eq!(current_fields(&conn, 1).unwrap().unwrap().branch, "");
         assert_eq!(task_log(&conn), vec!["Branch cleared"]);
+    }
+
+    #[test]
+    fn board_limits_done_column_and_loads_only_the_preview() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_app_schema(&conn).unwrap();
+        let long = format!("\n  \n  {}\nsecond line", "é".repeat(150));
+        conn.execute_batch(
+            "INSERT INTO users (username, email, pass_hash) VALUES ('u', 'u@x', 'h');
+             INSERT INTO projects (name) VALUES ('P'), ('Q');
+             INSERT INTO project_tokens (project_id, user_id, token) VALUES (1, 1, 'secret');
+             INSERT INTO tasks (user_id, project_id, title, status) VALUES (1, 1, 'todo', 'todo');",
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET description = ?1 WHERE id = 1", [&long]).unwrap();
+        // 35 tâches done dans P et 2 dans Q, terminées dans l'ordre inverse de
+        // leur id pour P (la plus récemment terminée n'est pas la plus récente).
+        for i in 0..37 {
+            let project = if i < 35 { 1 } else { 2 };
+            conn.execute("INSERT INTO tasks (user_id, project_id, title, status) VALUES (1, ?1, 't', 'done')", [project])
+                .unwrap();
+        }
+        for id in (2..=38).rev() {
+            conn.execute("INSERT INTO task_log (task_id, author, kind) VALUES (?1, 'u', 'move')", [id]).unwrap();
+        }
+        let p = fetch_projects(&conn, 1).unwrap();
+        let cols = board_columns(&conn, &p, 0, false).unwrap();
+        let done = cols.iter().find(|c| c.status.value == "done").unwrap();
+        assert_eq!((done.tasks.len(), done.hidden, done.total()), (30, 7, 37));
+        // Les 30 terminées en dernier : ids 2 à 31, la plus récente en haut.
+        assert_eq!(done.tasks.first().unwrap().id, 2);
+        assert_eq!(done.tasks.last().unwrap().id, 31);
+        assert!(done.over_done_limit());
+        let html = BoardTemplate { user: None, selected_project: 0, columns: cols, suspension: None, all_done: false }.render().unwrap();
+        assert!(html.contains(r#"data-total="37""#) && html.contains("Show all 37 done tasks"), "{html}");
+        let cols = board_columns(&conn, &p, 0, true).unwrap();
+        let html = BoardTemplate { user: None, selected_project: 0, columns: cols, suspension: None, all_done: true }.render().unwrap();
+        assert!(html.contains("project=0&amp;done=all\"") && html.contains("Show only the last 30"), "{html}");
+        let cols = board_columns(&conn, &p, 2, false).unwrap();
+        let done = cols.iter().find(|c| c.status.value == "done").unwrap();
+        assert_eq!((done.tasks.len(), done.hidden), (2, 0));
+        let cols = board_columns(&conn, &p, 1, true).unwrap();
+        let done = cols.iter().find(|c| c.status.value == "done").unwrap();
+        assert_eq!((done.tasks.len(), done.hidden), (35, 0));
+        // Cartes : aperçu seulement, ni description ni token.
+        let todo = &cols.iter().find(|c| c.status.value == "todo").unwrap().tasks[0];
+        assert_eq!(todo.description_preview, first_line_preview(&long));
+        assert!(todo.description.is_empty());
+        assert!(todo.project.as_ref().unwrap().token.is_empty());
+        // L'API sans limite liste tout.
+        assert_eq!(fetch_tasks(&conn, &TaskFilter::default()).unwrap().len(), 38);
+        // Une tâche seule : description complète ; token seulement sur demande.
+        let one = find_task(&conn, 1).unwrap().unwrap();
+        assert_eq!(one.description, long);
+        assert!(one.project.as_ref().unwrap().token.is_empty());
+        let with = fetch_task_with_token(&conn, 1, 1).ok().unwrap();
+        assert_eq!(with.project.unwrap().token, "secret");
+        assert_eq!(fetch_task_with_token(&conn, 2, 1).ok().unwrap().project.unwrap().token, "");
+    }
+
+    #[test]
+    fn sql_preview_matches_full_preview() {
+        let conn = Connection::open_in_memory().unwrap();
+        let cases = [
+            String::new(),
+            "\r\n\t  hello \nworld".into(),
+            "x".repeat(140),
+            format!("{}  \nnext", "y".repeat(139)),
+            "z".repeat(141),
+            "é".repeat(200),
+        ];
+        for d in cases {
+            let cut: String = conn
+                .query_row("SELECT substr(ltrim(?1, char(9, 10, 13, 32)), 1, 141)", [&d], |r| r.get(0))
+                .unwrap();
+            assert_eq!(first_line_preview(&cut), first_line_preview(&d), "{d:?}");
+        }
     }
 }

@@ -73,8 +73,9 @@
           if (n.classList.contains('task') && !n.hidden) { after = true; break; }
         sep.hidden = !after;
       }
+      // Total de l'état, cartes non affichées comprises (colonne done limitée).
       var total = col.querySelectorAll('.card.task').length;
-      var label = words.length && total ? shown + '/' + total : String(total);
+      var label = words.length && total ? shown + '/' + total : (col.dataset.total || String(total));
       var count = col.querySelector('header .count');
       if (count) count.textContent = label;
       var opt = wrap.querySelector('.col-picker option[value="' + col.dataset.status + '"]');

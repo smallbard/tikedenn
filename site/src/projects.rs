@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     Form,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 pub struct ProjectRow {
@@ -64,6 +64,17 @@ pub fn fetch_projects(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<P
         })
     })?
     .collect()
+}
+
+/// Token git de l'utilisateur pour un projet ('' s'il n'en a pas).
+pub fn user_token(conn: &Connection, project_id: i64, user_id: i64) -> rusqlite::Result<String> {
+    conn.query_row(
+        "SELECT token FROM project_tokens WHERE project_id = ?1 AND user_id = ?2",
+        [project_id, user_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
 }
 
 /// Projet désigné par son id ou son nom (API, CLI des agents).

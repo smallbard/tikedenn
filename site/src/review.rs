@@ -4,7 +4,7 @@
 //! libération d'une prise en charge.
 
 use crate::auth::CurrentUser;
-use crate::board::{fetch_one_task, is_safe_branch, redirect_edit, wf_redirect, TaskRow};
+use crate::board::{fetch_task_with_token, is_safe_branch, redirect_edit, wf_redirect, TaskRow};
 use crate::git_diff;
 use crate::projects::is_safe_repo_url;
 use crate::web::{render, AppError, AppResult};
@@ -97,7 +97,7 @@ pub async fn approve_task(
     expect: &str,
 ) -> Result<Result<(), WfError>, AppError> {
     // Connexion rendue au pool avant le fetch (qui peut durer).
-    let task = fetch_one_task(&*state.conn()?, user.id, id)?;
+    let task = fetch_task_with_token(&*state.conn()?, user.id, id)?;
     let sha = match head_of(&task).await {
         Ok(sha) => sha,
         Err(msg) => return Ok(Err(WfError::Conflict(format!("Cannot approve: {msg}")))),

@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,15 +48,26 @@ pub struct Ctx {
     /// Tâches en cours dont l'état doit être revérifié sans attendre (la
     /// boucle les a reprises dans la file alors qu'un agent y travaille).
     recheck: Arc<Mutex<HashSet<i64>>>,
+    /// Arrêt du worker demandé (SIGTERM / SIGINT) : les agents en cours sont
+    /// arrêtés, aucune tâche n'est plus prise.
+    stop: Arc<AtomicBool>,
 }
 
 impl Ctx {
     pub fn new(cfg: Config, client: Client, claimer: String) -> Ctx {
-        Ctx { cfg, client, claimer, pause: Arc::new(Mutex::new(None)), recheck: Arc::default() }
+        Ctx { cfg, client, claimer, pause: Arc::new(Mutex::new(None)), recheck: Arc::default(), stop: Arc::default() }
     }
 
     fn request_recheck(&self, id: i64) {
         self.recheck.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
     }
 
     fn take_recheck(&self, id: i64) -> bool {
@@ -358,6 +370,10 @@ pub(crate) fn run_agent(
         if let Some(status) = child.try_wait()? {
             break Outcome::Exited(status);
         }
+        if ctx.stopping() {
+            stop_child(&mut child);
+            break Outcome::Stopped("the worker is shutting down".into());
+        }
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
@@ -455,6 +471,22 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     git::ensure_not_base(&branch, &base, &project)?;
     let wt = task_worktree(&ctx.cfg, &project, id);
     prepare_worktree(&repo, &wt, &branch, &base)?;
+    // Agent d'une exécution précédente qui a survécu à son worker (tué hors
+    // systemd : `claude` est rattaché à init) : arrêté avant d'en lancer un
+    // second dans le même worktree.
+    let orphans = taskenv::stop_leftovers(&wt);
+    if !orphans.is_empty() {
+        let list = taskenv::describe(&orphans);
+        println!("[#{id}] stopped {} process(es) left running by a previous run:\n{list}", orphans.len());
+        let _ = ctx.client.comment(
+            id,
+            &format!(
+                "Before starting the agent, the worker stopped {} process(es) left running by a previous run:\n```\n{list}\n```",
+                orphans.len()
+            ),
+            "comment",
+        );
+    }
     let task = ctx.client.task(id)?;
 
     let mut prompt = agent_prompt(&task, &branch, &base, &wt);
@@ -567,15 +599,37 @@ fn push_leftovers(wt: &Path, branch: &str, base: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Texte d'un panic (message de `panic!` le plus souvent).
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+/// Attend la fin d'un thread terminé ; son panic éventuel est journalisé.
+fn reap(what: &str, handle: JoinHandle<()>) {
+    if let Err(payload) = handle.join() {
+        eprintln!("{what}: thread panicked: {}", panic_message(payload.as_ref()));
+    }
+}
+
 /// Lance le traitement d'une tâche dans un thread ; une erreur de
-/// préparation renvoie la tâche en revue avec l'explication.
+/// préparation, ou un panic, renvoie la tâche en revue avec l'explication.
 fn spawn_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: PathBuf, resumed: bool) -> (i64, JoinHandle<()>) {
     let (ctx, agent) = (ctx.clone(), agent.to_string());
     let id = task.summary.id;
     (id, thread::spawn(move || {
-        if let Err(e) = run_task(&ctx, &agent, task, project, repo, resumed) {
-            eprintln!("[#{id}] error: {e:#}");
-            let note = format!("The worker could not run the task: {e:#}");
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(&ctx, &agent, task, project, repo, resumed)));
+        let failure = match run {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(payload) => Some(format!("the worker thread panicked: {}", panic_message(payload.as_ref()))),
+        };
+        if let Some(e) = failure {
+            eprintln!("[#{id}] error: {e}");
+            let note = format!("The worker could not run the task: {e}");
             if let Err(e2) = ctx.client.move_to(id, "review", Some(&note)) {
                 eprintln!("[#{id}] could not report the error: {e2}");
             }
@@ -607,9 +661,9 @@ fn start_task(
 }
 
 /// Marqueur local d'une tâche en cours (`<work_dir>/running/task-<id>`,
-/// contenant le pid du worker) : supprimé à la fin du traitement, il reste
-/// si le worker est tué, et empêche un autre worker vivant de la machine de
-/// reprendre la tâche.
+/// contenant le pid du worker et, sous Linux, l'heure de démarrage du
+/// processus) : supprimé à la fin du traitement, il reste si le worker est
+/// tué, et empêche un autre worker vivant de la machine de reprendre la tâche.
 struct RunningMarker(PathBuf);
 
 fn marker_path(cfg: &Config, id: i64) -> PathBuf {
@@ -622,7 +676,12 @@ impl RunningMarker {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&path, std::process::id().to_string());
+        let pid = std::process::id();
+        let content = match process_start_time(pid) {
+            Some(start) => format!("{pid} {start}"),
+            None => pid.to_string(),
+        };
+        let _ = std::fs::write(&path, content);
         RunningMarker(path)
     }
 }
@@ -633,20 +692,39 @@ impl Drop for RunningMarker {
     }
 }
 
+/// Heure de démarrage d'un processus (champ 22 de `/proc/<pid>/stat`, en
+/// tops d'horloge depuis le boot) : avec le pid, identifie le processus
+/// sans confusion avec un pid réutilisé. Linux seulement.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Le nom du programme (champ 2, entre parenthèses) peut contenir des
+    // espaces : on repart de la dernière parenthèse fermante (champ 3 = état).
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// Vrai si un autre worker encore vivant traite la tâche sur cette machine.
 fn held_by_live_worker(cfg: &Config, id: i64) -> bool {
-    let Ok(pid) = std::fs::read_to_string(marker_path(cfg, id)) else { return false };
-    let pid = pid.trim();
-    if pid.is_empty() || pid == std::process::id().to_string() {
+    let Ok(content) = std::fs::read_to_string(marker_path(cfg, id)) else { return false };
+    let mut fields = content.split_whitespace();
+    let Some(pid) = fields.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
+    if pid == std::process::id() {
         return false;
     }
-    let proc = Path::new("/proc").join(pid);
     if Path::new("/proc/self").exists() {
-        // Linux : le pid doit encore être un `tkd` (pas un pid réutilisé).
-        return std::fs::read(proc.join("cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("tkd"));
+        // Linux : même pid et même heure de démarrage, pas un pid réutilisé.
+        if let Some(start) = fields.next().and_then(|s| s.parse::<u64>().ok()) {
+            return process_start_time(pid) == Some(start);
+        }
+        // Marqueur d'une version précédente (pid seul) : le programme doit
+        // être un `tkd worker` (pas `tkd logs -f`, `tkd show`…).
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+        let mut args = cmdline.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).into_owned());
+        let is_tkd = args.next().is_some_and(|a| Path::new(&a).file_name().is_some_and(|n| n == "tkd"));
+        return is_tkd && args.any(|a| a == "worker");
     }
     Command::new("kill")
-        .args(["-0", pid])
+        .args(["-0", &pid.to_string()])
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
@@ -670,6 +748,69 @@ fn interrupted_tasks(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64]) -
         }
     }
     out
+}
+
+/// Signaux d'arrêt (SIGTERM / SIGINT) reçus par le worker.
+static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+mod signals {
+    use super::{Ordering, STOP_SIGNALS};
+    use std::os::raw::c_int;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    extern "C" {
+        fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn _exit(status: c_int) -> !;
+    }
+
+    /// Premier signal : arrêt propre (la boucle du worker arrête les agents) ;
+    /// second signal : sortie immédiate.
+    extern "C" fn on_signal(_: c_int) {
+        if STOP_SIGNALS.fetch_add(1, Ordering::SeqCst) > 0 {
+            // Seules des fonctions async-signal-safe ici.
+            unsafe { _exit(130) }
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            signal(SIGINT, on_signal);
+            signal(SIGTERM, on_signal);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    pub fn install() {}
+}
+
+fn stop_requested() -> bool {
+    STOP_SIGNALS.load(Ordering::SeqCst) > 0
+}
+
+/// Arrêt propre : les agents en cours sont arrêtés (tâche laissée en cours,
+/// worktree conservé : reprise au redémarrage), le déploiement en cours est
+/// attendu.
+fn shut_down(ctx: &Ctx, agents: Vec<(i64, JoinHandle<()>)>, deploying: Option<JoinHandle<()>>) {
+    ctx.request_stop();
+    if !agents.is_empty() || deploying.is_some() {
+        println!(
+            "Stopping: waiting for {} agent(s){} (send the signal again to quit at once).",
+            agents.len(),
+            if deploying.is_some() { " and the current deploy" } else { "" }
+        );
+    }
+    for (id, h) in agents {
+        reap(&format!("[#{id}]"), h);
+    }
+    if let Some(h) = deploying {
+        reap("deploy", h);
+    }
+    println!("Worker stopped.");
 }
 
 /// Intervalle du ménage des worktrees.
@@ -749,6 +890,7 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
         bail!("The worker needs a read & write token.");
     }
     let ctx = Ctx::new(cfg, client, format!("{}/{}", me.username, me.token));
+    signals::install();
     if opts.work {
         agent_command(&ctx.cfg, &opts.agent)?;
     }
@@ -769,9 +911,19 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
     let mut last_gc: Option<Instant> = None;
     let mut stuck_worktrees = std::collections::HashSet::new();
     loop {
-        agents.retain(|(_, h)| !h.is_finished());
+        if stop_requested() {
+            shut_down(&ctx, agents, deploying);
+            return Ok(());
+        }
+        for (id, h) in std::mem::take(&mut agents) {
+            if h.is_finished() {
+                reap(&format!("[#{id}]"), h);
+            } else {
+                agents.push((id, h));
+            }
+        }
         if deploying.as_ref().is_some_and(|h| h.is_finished()) {
-            deploying = None;
+            reap("deploy", deploying.take().unwrap());
         }
         let local = match local_projects(&ctx, &opts.projects) {
             Ok(l) => l,
@@ -879,8 +1031,18 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
         }
 
         if opts.once && !claimed {
-            for h in agents.drain(..).map(|(_, h)| h).chain(deploying.take()) {
-                let _ = h.join();
+            while !stop_requested() && (agents.iter().any(|(_, h)| !h.is_finished()) || deploying.as_ref().is_some_and(|h| !h.is_finished())) {
+                thread::sleep(Duration::from_millis(200));
+            }
+            if stop_requested() {
+                shut_down(&ctx, agents, deploying);
+                return Ok(());
+            }
+            for (id, h) in agents.drain(..) {
+                reap(&format!("[#{id}]"), h);
+            }
+            if let Some(h) = deploying.take() {
+                reap("deploy", h);
             }
             println!("Nothing left to do.");
             return Ok(());
@@ -891,7 +1053,7 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
         while Instant::now() < deadline {
             thread::sleep(Duration::from_secs(2));
             let freed = agents.iter().any(|(_, h)| h.is_finished()) || deploying.as_ref().is_some_and(|h| h.is_finished());
-            if freed || (opts.once && claimed) {
+            if freed || (opts.once && claimed) || stop_requested() {
                 break;
             }
         }
@@ -904,6 +1066,7 @@ mod tests {
 
     #[test]
     fn markers_tell_live_workers_from_dead_ones() {
+        use std::os::unix::process::CommandExt;
         let dir = std::env::temp_dir().join(format!("tkd-marker-test-{}", std::process::id()));
         let mut cfg = Config::default();
         cfg.worker.work_dir = dir.to_string_lossy().into_owned();
@@ -914,16 +1077,43 @@ mod tests {
         assert!(!held_by_live_worker(&cfg, 1));
         drop(marker);
         assert!(!marker_path(&cfg, 1).exists());
-        // Worker tué (pid disparu) ou pid réutilisé par un autre programme.
+        // Worker tué (pid disparu).
         std::fs::create_dir_all(dir.join("running")).unwrap();
         std::fs::write(marker_path(&cfg, 2), "999999999").unwrap();
         assert!(!held_by_live_worker(&cfg, 2));
-        let mut other = Command::new("sleep").arg("5").spawn().unwrap();
+        std::fs::write(marker_path(&cfg, 2), "999999999 12345").unwrap();
+        assert!(!held_by_live_worker(&cfg, 2));
+        // Processus vivant reconnu par son pid et son heure de démarrage ;
+        // une autre heure de démarrage = pid réutilisé.
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = process_start_time(other.id()).expect("start time from /proc");
+        std::fs::write(marker_path(&cfg, 3), format!("{} {start}", other.id())).unwrap();
+        assert!(held_by_live_worker(&cfg, 3));
+        std::fs::write(marker_path(&cfg, 3), format!("{} {}", other.id(), start + 1)).unwrap();
+        assert!(!held_by_live_worker(&cfg, 3));
+        // Ancien marqueur (pid seul) : un pid réutilisé par un autre programme,
+        // même un `tkd` qui n'est pas un worker (`tkd logs -f`), ne bloque rien.
         std::fs::write(marker_path(&cfg, 3), other.id().to_string()).unwrap();
         assert!(!held_by_live_worker(&cfg, 3));
-        let _ = other.kill();
-        let _ = other.wait();
+        let mut logs = Command::new("sh").arg0("/usr/local/bin/tkd").args(["-c", "sleep 30; true", "logs"]).spawn().unwrap();
+        std::fs::write(marker_path(&cfg, 4), logs.id().to_string()).unwrap();
+        assert!(!held_by_live_worker(&cfg, 4));
+        let mut worker = Command::new("sh").arg0("tkd").args(["-c", "sleep 30; true", "worker"]).spawn().unwrap();
+        std::fs::write(marker_path(&cfg, 5), worker.id().to_string()).unwrap();
+        assert!(held_by_live_worker(&cfg, 5));
+        for c in [&mut other, &mut logs, &mut worker] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn panic_messages_are_readable() {
+        let p = std::panic::catch_unwind(|| panic!("boom {}", 1)).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "boom 1");
+        let p = std::panic::catch_unwind(|| panic!("static")).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "static");
     }
 
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1122,6 +1312,26 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_stops_when_the_worker_shuts_down() {
+        let state = Arc::new(Mutex::new(task(47, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, wt) = fake_ctx("shutdown", fake_server(state.clone()), "exec sleep 60");
+        let (ctx2, wt2) = (ctx.clone(), wt.clone());
+        let run = thread::spawn(move || run_agent(&ctx2, "claude", 47, &wt2, "do it", "progress", "Worker started claude"));
+        wait_for("the agent to start", || state.lock().unwrap().log.iter().any(|l| l.body.contains("Worker started")));
+        let asked = Instant::now();
+        ctx.request_stop();
+        let (outcome, _, _) = run.join().unwrap().unwrap();
+        match outcome {
+            Outcome::Stopped(reason) => assert!(reason.contains("shutting down"), "{reason}"),
+            _ => panic!("the agent should have been stopped"),
+        }
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        // La tâche reste en cours (reprise au redémarrage du worker).
+        assert_eq!(state.lock().unwrap().summary.status, "progress");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
     fn the_agent_goes_on_when_its_expired_lease_is_claimed_again() {
         let state = Arc::new(Mutex::new(task(43, "progress", vec![entry(1, ME, "move", "todo → progress")])));
         let (ctx, wt) = fake_ctx("lease", fake_server(state.clone()), "sleep 1; echo done");
@@ -1234,6 +1444,25 @@ mod tests {
         assert_eq!(t.summary.status, "todo", "{:?}", t.log);
         assert!(t.log.last().unwrap().body.contains("progress → todo"));
         assert!(ctx.paused_for().is_some(), "agents are paused");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_orphan_agent_is_stopped_before_a_new_one_starts() {
+        // Agent d'une exécution précédente, survivant à son worker : il
+        // porte le TIKEDENN_TMP du worktree de la tâche.
+        let wt = std::env::temp_dir().join(format!("tkd-worker-orphan-{}", std::process::id())).join("worktrees/p/task-48");
+        let mut orphan = Command::new("sleep").arg("60").env("TIKEDENN_TMP", taskenv::tmp_dir(&wt)).spawn().unwrap();
+        // Le nouvel agent note si l'orphelin tourne encore (hors zombie).
+        let script = format!(
+            "s=$(cut -d' ' -f3 /proc/{}/stat 2>/dev/null); if [ -n \"$s\" ] && [ \"$s\" != Z ]; then touch orphan-alive; fi; exit 1",
+            orphan.id()
+        );
+        let (ctx, t) = run_on_pushed_branch("orphan", 48, &script);
+        assert!(!orphan.wait().unwrap().success(), "the orphan was killed");
+        assert!(!wt.join("orphan-alive").exists(), "the orphan was stopped before the new agent started");
+        assert!(t.log.iter().any(|l| l.body.contains("left running by a previous run")), "{:?}", t.log);
         std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 

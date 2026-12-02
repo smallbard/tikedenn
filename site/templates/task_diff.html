@@ -6,7 +6,7 @@
   <a class="linklike" href="/tasks/{{ task.id }}/edit?project={{ filter }}">← Back to the task</a>
 </div>
 <p class="diff-head">
-  #{{ task.id }} {{ task.title }} — <code>{{ task.branch }}</code> vs <code>{% if base.is_empty() %}main{% else %}{{ base }}{% endif %}</code>
+  #{{ task.id }} {{ task.title }} — <code>{{ task.branch }}</code>{% if !head_sha.is_empty() %} at <code title="{{ head_sha }}">{{ self.short_head() }}</code>{% endif %} vs <code>{% if base.is_empty() %}main{% else %}{{ base }}{% endif %}</code>
   {% if let Some(p) = task.project %}<span class="empty">— repo <code>{{ p.git_repo }}</code></span>{% endif %}
 </p>
 

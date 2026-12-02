@@ -46,7 +46,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, bool)> {
          json!({"type": "object", "properties": {"id": id, "ttl_minutes": {"type": "integer"}}, "required": ["id"]}), true),
         ("set_branch", "Set the git branch of a task (e.g. task/42-short-title).",
          json!({"type": "object", "properties": {"id": id, "branch": {"type": "string"}}, "required": ["id", "branch"]}), true),
-        ("update_task", "Update fields of a task; only the given fields change. Every change is recorded in the task log.",
+        ("update_task", "Update fields of a task (only in todo, progress or review); only the given fields change. Every change is recorded in the task log.",
          json!({"type": "object", "properties": {
              "id": id, "title": {"type": "string"}, "description": {"type": "string"}, "acceptance": {"type": "string"},
              "project": {"type": "string", "description": "Project id or name; empty = no project"},

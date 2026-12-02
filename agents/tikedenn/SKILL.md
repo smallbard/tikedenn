@@ -12,8 +12,10 @@ States: `draft → todo → progress → review → deploy → done`.
 - **todo**: ready for an agent. **progress**: claimed by an agent (a renewable lease).
 - **review**: waiting for a human. The human either approves (→ deploy) or requests
   changes (→ todo again, with feedback in the task log).
-- **deploy / done**: after approval, the `tkd worker` merges the branch into the base
-  branch and runs `publish`. Agents never merge into the base branch themselves.
+- **deploy / done**: after approval, the `tkd worker` merges the approved commit into the
+  base branch and runs `publish`. Agents never merge into the base branch themselves, and
+  must not push to a branch once its task is approved: the deploy is then refused and the
+  task goes back to review. Agents can only edit a task in todo, progress or review.
   If the merge conflicts, the worker may ask an agent to rebase the branch on the base
   (then push it with `--force-with-lease`); the task goes back to review afterwards.
 

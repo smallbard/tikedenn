@@ -1,5 +1,6 @@
 <!-- Panneau de revue humaine (tâche en « review ») : dernier rapport de
-     l'agent, critères d'acceptation, approbation ou demande de modifications. -->
+     l'agent, critères d'acceptation, approbation ou demande de modifications.
+     `head_sha` (page du diff) : commit affiché, seul approuvé. -->
 <section class="review-panel">
   <h2>Human review</h2>
   {% if let Some(r) = task.last_report() %}
@@ -19,8 +20,9 @@
   <div class="review-actions">
     <form method="post" action="/tasks/{{ task.id }}/approve">
       <input type="hidden" name="filter" value="{{ filter }}">
+      {% if !head_sha.is_empty() %}<input type="hidden" name="sha" value="{{ head_sha }}">{% endif %}
       <textarea name="body" rows="2" placeholder="Optional comment"></textarea>
-      <button type="submit" class="approve">Approve → deploy</button>
+      <button type="submit" class="approve" title="Only {% if head_sha.is_empty() %}the current head of the branch{% else %}commit {{ head_sha }}{% endif %} will be deployed">Approve → deploy</button>
     </form>
     <form method="post" action="/tasks/{{ task.id }}/request-changes">
       <input type="hidden" name="filter" value="{{ filter }}">

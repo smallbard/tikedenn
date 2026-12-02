@@ -80,6 +80,10 @@ pub struct TaskDetail {
     /// Toutes les dépendances (terminées ou non).
     pub depends_on: Vec<i64>,
     pub repo: Option<Project>,
+    /// Commit de la branche approuvé par la revue (état deploy) : le seul que
+    /// le worker déploie. Vide hors de l'état deploy ou sans branche.
+    #[serde(default)]
+    pub approved_sha: String,
     pub files: Vec<FileInfo>,
     /// Journal, du plus ancien au plus récent.
     pub log: Vec<LogEntry>,

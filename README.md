@@ -16,8 +16,13 @@ draft ──human──▶ todo ──agent──▶ progress ──agent──�
   abandoned task (expired lease) can be taken over.
 - **review**: the agent pushed its branch and attached a report; the human
   reads the diff and **approves** (→ deploy) or **requests changes** (→ todo,
-  the feedback goes to the task log, which the next agent reads).
-- **deploy**: the worker merges the branch into the base branch, pushes, then
+  the feedback goes to the task log, which the next agent reads). Approving
+  freezes the reviewed commit of the branch (recorded in the task log): from
+  the diff page, the approval is refused if the branch moved since the page
+  was loaded.
+- **deploy**: the worker merges the approved commit into the base branch
+  (refused — back to review — if the branch no longer points to it: commits
+  pushed after the approval were not reviewed), pushes, then
   runs `publish <name>`; success → **done**, failure → back to review with the
   log. On a **merge conflict**, the project's agent is first asked to rebase
   the branch onto the base (conflict resolution, tests, push
@@ -25,7 +30,10 @@ draft ──human──▶ todo ──agent──▶ progress ──agent──�
   that the resolution is read before approving again.
 
 An agent can neither move a task from draft to todo nor approve a review:
-these transitions are reserved for humans (enforced by the server).
+these transitions are reserved for humans (enforced by the server). An agent
+can only edit a task (fields, branch, project) in todo, progress or review,
+and cannot move a task to or from a project reserved for humans
+(`agent: none`). Changing the branch of a task drops its approved commit.
 
 ## Repository layout
 
@@ -166,7 +174,8 @@ repository, `tkd next` and `tkd list` are limited to the project whose
    read), the worktree is kept (the next agent is told about the uncommitted
    changes) and the worker pauses the agents until the limit resets
    (otherwise 15 min) instead of draining the queue; deployments go on.
-4. Deploys approved tasks: `--no-ff` merge in a detached worktree, push of
+4. Deploys approved tasks: `--no-ff` merge of the approved commit (the
+   remote branch must still point to it) in a detached worktree, push of
    the base, `publish <name> --repo <folder>` (the user's clone if it is
    clean and on the base, otherwise the worktree), publish log attached to
    the task. Merge conflict: the rebase is handed to the agent (task

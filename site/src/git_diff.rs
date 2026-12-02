@@ -50,12 +50,22 @@ pub struct TaskDiffTemplate {
     pub task: TaskRow,
     /// Branche de base réellement utilisée (main, master…).
     pub base: String,
+    /// Commit de la branche affiché : l'approbation depuis cette page porte
+    /// sur lui (refusée si la branche a bougé entre-temps). Vide en erreur.
+    pub head_sha: String,
     pub files: Vec<DiffFile>,
     /// Cartes et onglets de qualité (absents en cas d'erreur).
     pub quality: Option<QualityReport>,
     pub error: Option<String>,
     /// Filtre projet du tableau à préserver (formulaires de revue).
     pub filter: i64,
+}
+
+impl TaskDiffTemplate {
+    /// Commit affiché, abrégé (12 caractères).
+    pub fn short_head(&self) -> &str {
+        self.head_sha.get(..12).unwrap_or(&self.head_sha)
+    }
 }
 
 /// Trouve la première ref existante parmi `pairs` (nom affiché, ref) et renvoie
@@ -256,6 +266,8 @@ fn fill_excerpts(
 /// Diff calculé : base utilisée, fichiers, rapport de qualité.
 struct BranchDiff {
     base: String,
+    /// Commit de la branche affiché (figé si la revue l'approuve).
+    head: String,
     files: Vec<DiffFile>,
     quality: QualityReport,
 }
@@ -298,13 +310,51 @@ fn open_cache(path: &std::path::Path, repo_url: &str) -> Result<Repository, Stri
     Ok(repo)
 }
 
+/// Met à jour (fetch) le clone en cache du projet. `token` : token
+/// optionnel de l'utilisateur, utilisé en authentification http(s) (dépôts
+/// privés GitHub/GitLab/Gitea). Le fetch est refait à chaque fois (et doit
+/// réussir) : le cache ne donne jamais accès à un dépôt privé sans token
+/// valide. L'appelant tient le verrou du projet (`project_lock`).
+fn fetch_cache(project_id: i64, repo_url: &str, token: &str) -> Result<Repository, String> {
+    let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
+    {
+        let mut remote = repo
+            .find_remote("origin")
+            .map_err(|e| format!("Could not open the remote: {e}"))?;
+        let mut opts = FetchOptions::new();
+        opts.prune(FetchPrune::On);
+        if is_http_url(repo_url) && !token.is_empty() {
+            let tok = token.to_string();
+            let mut cbs = RemoteCallbacks::new();
+            // N'importe quel pseudo fonctionne avec les tokens GitHub / GitLab / Gitea ;
+            // le token sert de mot de passe (basic auth https).
+            cbs.credentials(move |_url, _username, _allowed_types| {
+                Cred::userpass_plaintext("x-access-token", &tok)
+            });
+            opts.remote_callbacks(cbs);
+        }
+        remote
+            .fetch(&["+refs/heads/*:refs/remotes/origin/*"], Some(&mut opts), None)
+            .map_err(|e| format!("Could not fetch {repo_url}: {e}"))?;
+    }
+    Ok(repo)
+}
+
+/// Commit (SHA complet) sur lequel pointe `branch` dans le dépôt distant,
+/// après un fetch du clone en cache : c'est le commit figé à l'approbation.
+pub fn branch_head(project_id: i64, repo_url: &str, branch: &str, token: &str) -> Result<String, String> {
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = fetch_cache(project_id, repo_url, token)?;
+    let (_, head) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
+        .ok_or_else(|| format!("Branch '{branch}' not found in the repository (not pushed yet?)."))?;
+    Ok(head.id().to_string())
+}
+
 /// Met à jour le clone en cache du projet et calcule le diff de `branch`
 /// depuis son point de divergence avec la branche de base (`base_pref`, ou
 /// main puis master) — comme la vue « three-dot » des forges.
-/// `token` : token optionnel de l'utilisateur, utilisé en authentification
-/// http(s) (dépôts privés GitHub/GitLab/Gitea). Le fetch est refait à chaque
-/// fois (et doit réussir) : le cache ne donne jamais accès à un dépôt privé
-/// sans token valide. Renvoie (nom de la base, fichiers).
+/// Renvoie (nom de la base, commit de la branche, fichiers).
 fn compute_branch_diff(
     project_id: i64,
     repo_url: &str,
@@ -314,25 +364,7 @@ fn compute_branch_diff(
 ) -> Result<BranchDiff, String> {
     let lock = project_lock(project_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
-    let mut remote = repo
-        .find_remote("origin")
-        .map_err(|e| format!("Could not open the remote: {e}"))?;
-    let mut opts = FetchOptions::new();
-    opts.prune(FetchPrune::On);
-    if is_http_url(repo_url) && !token.is_empty() {
-        let tok = token.to_string();
-        let mut cbs = RemoteCallbacks::new();
-        // N'importe quel pseudo fonctionne avec les tokens GitHub / GitLab / Gitea ;
-        // le token sert de mot de passe (basic auth https).
-        cbs.credentials(move |_url, _username, _allowed_types| {
-            Cred::userpass_plaintext("x-access-token", &tok)
-        });
-        opts.remote_callbacks(cbs);
-    }
-    remote
-        .fetch(&["+refs/heads/*:refs/remotes/origin/*"], Some(&mut opts), None)
-        .map_err(|e| format!("Could not fetch {repo_url}: {e}"))?;
+    let repo = fetch_cache(project_id, repo_url, token)?;
     let preferred = format!("refs/remotes/origin/{base_pref}");
     let bases: Vec<(&str, &str)> = if base_pref.is_empty() {
         vec![("main", "refs/remotes/origin/main"), ("master", "refs/remotes/origin/master")]
@@ -348,6 +380,7 @@ fn compute_branch_diff(
     })?;
     let (_, head_commit) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
         .ok_or_else(|| format!("Branch '{branch}' not found in the repository (not pushed yet?)."))?;
+    let head = head_commit.id().to_string();
     // Point de divergence : les commits arrivés sur la base depuis ne
     // polluent pas le diff.
     let base_commit = match repo.merge_base(base_commit.id(), head_commit.id()) {
@@ -426,7 +459,7 @@ fn compute_branch_diff(
     let mut quality = quality::analyze(&changed, &others, truncated);
     (quality.findings, quality.findings_total) = sast::scan(&sast_input);
     fill_excerpts(&mut quality, &sources, &others);
-    Ok(BranchDiff { base, files, quality })
+    Ok(BranchDiff { base, head, files, quality })
 }
 
 /// Page du diff entre la branche de la tâche et la branche de base, avec le
@@ -440,9 +473,9 @@ pub async fn task_diff_page(
     // Connexion rendue au pool avant le clone (qui peut durer).
     let task = fetch_one_task(&*state.conn()?, user.id, id)?;
     let page = |task: TaskRow, status, result: Result<BranchDiff, String>| -> Response {
-        let (base, files, quality, error) = match result {
-            Ok(d) => (d.base, d.files, Some(d.quality), None),
-            Err(e) => (String::new(), vec![], None, Some(e)),
+        let (base, head_sha, files, quality, error) = match result {
+            Ok(d) => (d.base, d.head, d.files, Some(d.quality), None),
+            Err(e) => (String::new(), String::new(), vec![], None, Some(e)),
         };
         let filter = task.project_id_or_zero();
         let mut resp = render(&TaskDiffTemplate {
@@ -450,6 +483,7 @@ pub async fn task_diff_page(
             filter,
             task,
             base,
+            head_sha,
             files,
             quality,
             error,

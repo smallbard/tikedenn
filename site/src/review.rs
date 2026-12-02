@@ -1,12 +1,14 @@
 //! Actions humaines sur le journal et la revue d'une tâche : commentaire,
-//! approbation (review → deploy, le worker publie ensuite), demande de
+//! approbation (review → deploy au commit relu, le worker publie ensuite), demande de
 //! modifications (review → todo, un agent reprend la tâche avec le retour),
 //! libération d'une prise en charge.
 
 use crate::auth::CurrentUser;
-use crate::board::{redirect_edit, wf_redirect};
-use crate::web::{render, AppResult};
-use crate::workflow::{self, Actor};
+use crate::board::{fetch_one_task, is_safe_branch, redirect_edit, wf_redirect, TaskRow};
+use crate::git_diff;
+use crate::projects::is_safe_repo_url;
+use crate::web::{render, AppError, AppResult};
+use crate::workflow::{self, Actor, WfError};
 use crate::AppState;
 use askama::Template;
 use axum::{
@@ -58,25 +60,86 @@ fn status_of(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<St
         .optional()
 }
 
-/// Approuve la revue : la tâche passe en `deploy` (commentaire optionnel).
+#[derive(Deserialize)]
+pub struct ApproveForm {
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    filter: i64,
+    /// Commit affiché au relecteur (page du diff) ; vide depuis la page de
+    /// la tâche (la tête de la branche à cet instant est alors approuvée).
+    #[serde(default)]
+    sha: String,
+}
+
+/// Approuve une tâche (passage en `deploy`, par un humain) en figeant le
+/// commit de sa branche sur le dépôt distant : le worker ne déploiera que
+/// lui. `seen` : commit relu (page du diff) — refus si la branche a bougé
+/// depuis. Sert à l'approbation de la revue comme aux déplacements manuels
+/// vers « To deploy ».
+pub async fn approve_task(
+    state: &AppState,
+    user: &CurrentUser,
+    id: i64,
+    seen: &str,
+    comment: &str,
+) -> Result<Result<(), WfError>, AppError> {
+    // Connexion rendue au pool avant le fetch (qui peut durer).
+    let task = fetch_one_task(&*state.conn()?, user.id, id)?;
+    let sha = match head_of(&task).await {
+        Ok(sha) => sha,
+        Err(msg) => return Ok(Err(WfError::Conflict(format!("Cannot approve: {msg}")))),
+    };
+    let seen = seen.trim();
+    if !seen.is_empty() && sha.as_deref() != Some(seen) {
+        let now = sha.as_deref().map_or("nowhere".to_string(), |s| format!("`{s}`"));
+        return Ok(Err(WfError::Conflict(format!(
+            "The branch moved since the diff was displayed (reviewed `{seen}`, now at {now}): \
+             reload the diff and review the new commits before approving."
+        ))));
+    }
+    let conn = state.conn()?;
+    Ok(workflow::approve(&conn, &Actor::Human(user.clone()), id, sha.as_deref(), comment))
+}
+
+/// Commit actuel de la branche de la tâche sur le dépôt distant (None si la
+/// tâche n'a pas de branche : rien à merger).
+async fn head_of(task: &TaskRow) -> Result<Option<String>, String> {
+    let branch = task.branch.trim().to_string();
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    if !is_safe_branch(&branch) {
+        return Err("invalid branch name.".into());
+    }
+    let project = task.project.as_ref().ok_or("the task has a branch but no project (git repository).")?;
+    let repo_url = project.git_repo.trim().to_string();
+    if !is_safe_repo_url(&repo_url) {
+        return Err("the project has no valid git repository.".into());
+    }
+    let (project_id, token) = (project.id, project.token.trim().to_string());
+    tokio::task::spawn_blocking(move || git_diff::branch_head(project_id, &repo_url, &branch, &token))
+        .await
+        .unwrap_or_else(|e| Err(format!("git task failed: {e}")))
+        .map(Some)
+}
+
+/// Approuve la revue : la tâche passe en `deploy` (commentaire optionnel),
+/// au commit relu.
 pub async fn approve(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<i64>,
-    Form(f): Form<CommentForm>,
+    Form(f): Form<ApproveForm>,
 ) -> AppResult {
-    let conn = state.conn()?;
-    if status_of(&conn, id)?.as_deref() != Some("review") {
+    if status_of(&*state.conn()?, id)?.as_deref() != Some("review") {
         return Ok(redirect_edit(id, f.filter, Some("Only a task in review can be approved.")));
     }
     let body = f.body.trim();
     if too_long(body) {
         return Ok(redirect_edit(id, f.filter, Some("The comment is too long.")));
     }
-    let actor = Actor::Human(user);
-    let text = if body.is_empty() { "Approved".to_string() } else { format!("Approved: {body}") };
-    workflow::log(&conn, id, &actor, "review", &text)?;
-    if let Err(e) = workflow::move_task(&conn, &actor, id, "deploy", None) {
+    if let Err(e) = approve_task(&state, &user, id, &f.sha, body).await? {
         return wf_redirect(id, f.filter, e);
     }
     Ok(redirect_edit(id, f.filter, None))

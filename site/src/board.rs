@@ -8,7 +8,7 @@ use crate::auth::CurrentUser;
 use crate::projects::{fetch_projects, ProjectRow};
 use crate::web::{redirect_with_error, render, AppError, AppResult};
 use crate::order;
-use crate::workflow::{self, Actor, WfError, CLAIM_ACTIVE_SQL, STATE_SEQ_SQL};
+use crate::workflow::{self, Actor, WfError, WfResult, CLAIM_ACTIVE_SQL, STATE_SEQ_SQL};
 use crate::AppState;
 use askama::Template;
 use axum::{
@@ -59,6 +59,8 @@ pub struct TaskRow {
     pub priority: i64,
     /// Branche git optionnelle associée à la tâche (diff vs la branche de base).
     pub branch: String,
+    /// Commit de la branche approuvé (état deploy, voir `workflow::approve`).
+    pub approved_sha: String,
     pub title: String,
     pub description: String,
     /// Critères d'acceptation (ce que la revue vérifiera).
@@ -159,6 +161,7 @@ impl TaskRow {
             created_at: self.created_at.clone(),
             depends_on: self.depends_on.clone(),
             repo: self.project.as_ref().map(ProjectRow::to_api),
+            approved_sha: self.approved_sha.clone(),
             files: self
                 .files
                 .iter()
@@ -195,7 +198,7 @@ fn task_select() -> String {
                 (SELECT group_concat(depends_on) FROM task_deps WHERE task_id = t.id),
                 (SELECT group_concat(d.depends_on) FROM task_deps d JOIN tasks o ON o.id = d.depends_on
                  WHERE d.task_id = t.id AND o.status != 'done'),
-                u.username, t.created_at, t.updated_at, p.agent, {STATE_SEQ_SQL}
+                u.username, t.created_at, t.updated_at, p.agent, {STATE_SEQ_SQL}, t.approved_sha
          FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
          LEFT JOIN project_tokens pt ON pt.project_id = p.id AND pt.user_id = ?1
          LEFT JOIN users u ON u.id = t.user_id"
@@ -234,6 +237,7 @@ fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         status: r.get(7)?,
         priority: r.get(8)?,
         branch: r.get(9)?,
+        approved_sha: r.get(23)?,
         title: r.get(10)?,
         description_preview: first_line_preview(&description),
         description,
@@ -492,6 +496,9 @@ pub struct TaskEditTemplate {
     /// Filtre projet actif du tableau, à préserver au retour.
     pub filter: i64,
     pub error: Option<String>,
+    /// Commit relu par l'approbation (page du diff seulement ; vide ici :
+    /// l'approbation porte alors sur la tête de la branche à cet instant).
+    pub head_sha: String,
 }
 
 #[derive(Template)]
@@ -613,6 +620,7 @@ pub async fn edit_task_page(
         priorities: &PRIORITIES,
         filter: q.project.unwrap_or(0),
         error: q.error,
+        head_sha: String::new(),
     }))
 }
 
@@ -781,7 +789,8 @@ pub async fn update_task(
     };
     let changed = conn.execute(
         "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
-                priority = ?5, branch = ?6, updated_at = datetime('now')
+                priority = ?5, branch = ?6, updated_at = datetime('now'),
+                approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
          WHERE id = ?7",
         rusqlite::params![t.title, t.description, t.acceptance, t.project_id, t.priority, t.branch, id],
     )?;
@@ -789,12 +798,27 @@ pub async fn update_task(
         return Err(AppError::not_found("Task not found."));
     }
     save_deps(&conn, id, &t.depends_on)?;
+    drop(conn);
     if !f.status.is_empty() {
-        if let Err(e) = workflow::move_task(&conn, &Actor::Human(user), id, &f.status, None) {
+        if let Err(e) = move_as_human(&state, &user, id, &f.status).await? {
             return wf_redirect(id, f.filter, e);
         }
     }
     Ok(redirect_edit(id, f.filter, None))
+}
+
+/// Changement d'état demandé par un humain : passer en « To deploy »
+/// approuve la tâche au commit actuel de sa branche (voir
+/// `review::approve_task`).
+async fn move_as_human(state: &AppState, user: &CurrentUser, id: i64, to: &str) -> Result<WfResult, AppError> {
+    let conn = state.conn()?;
+    let from: Option<String> =
+        conn.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+    if to == "deploy" && from.as_deref().is_some_and(|s| s != "deploy") {
+        drop(conn);
+        return crate::review::approve_task(state, user, id, "", "").await;
+    }
+    Ok(workflow::move_task(&conn, &Actor::Human(user.clone()), id, to, None))
 }
 
 #[derive(Deserialize)]
@@ -810,8 +834,7 @@ pub async fn move_task(
     Path(id): Path<i64>,
     Form(f): Form<MoveForm>,
 ) -> AppResult {
-    let conn = state.conn()?;
-    match workflow::move_task(&conn, &Actor::Human(user), id, &f.status, None) {
+    match move_as_human(&state, &user, id, &f.status).await? {
         Ok(()) => Ok(axum::http::StatusCode::NO_CONTENT.into_response()),
         Err(WfError::Db(e)) => Err(e.into()),
         Err(e) => Ok((e.status(), e.message()).into_response()),

@@ -388,6 +388,10 @@ fn function_header(header: &[Tok], lang: Lang) -> Option<(String, usize)> {
 /// Fonctions des langages à accolades (blocs `{ }`).
 fn brace_functions(toks: &[Tok], lang: Lang) -> Vec<Function> {
     let mut out: Vec<Function> = vec![];
+    // Complexité cyclomatique brute de chaque fonction de `out`, accumulée en
+    // signé (un `match` vaut −1 avant ses bras) et ramenée à 1 au minimum à la
+    // fin seulement.
+    let mut score: Vec<i32> = vec![];
     // Pile des blocs ouverts : fonction éventuelle, profondeur de parenthèses
     // à restaurer à la fermeture.
     // à restaurer à la fermeture, bloc imbriqué au sens cognitif (corps d'un
@@ -412,6 +416,7 @@ fn brace_functions(toks: &[Tok], lang: Lang) -> Vec<Function> {
                 "{" => {
                     let f = function_header(&toks[header_start..i], lang).map(|(name, line)| {
                         out.push(Function { name, start: line, end: 0, complexity: 1, cognitive: 0 });
+                        score.push(1);
                         out.len() - 1
                     });
                     open.push((f, depth, pending_nest && f.is_none()));
@@ -455,10 +460,7 @@ fn brace_functions(toks: &[Tok], lang: Lang) -> Vec<Function> {
             nesting += *nests as u32;
         }
         let Some(f) = current else { continue };
-        let d = decision(toks, i, lang);
-        if d != 0 {
-            out[f].complexity = (out[f].complexity as i32 + d).max(1) as u32;
-        }
+        score[f] += decision(toks, i, lang);
         let (base, nested, opens) = cognitive_step(toks, i, lang);
         out[f].cognitive += base + if nested { nesting } else { 0 };
         if opens {
@@ -470,6 +472,9 @@ fn brace_functions(toks: &[Tok], lang: Lang) -> Vec<Function> {
             }
             last_logic = t.text;
         }
+    }
+    for (f, s) in out.iter_mut().zip(score) {
+        f.complexity = s.max(1) as u32;
     }
     let last = toks.last().map_or(0, |t| t.line);
     for f in out.iter_mut().filter(|f| f.end == 0) {
@@ -1200,6 +1205,10 @@ impl Foo {
 "#;
         // branchy : 1 + if + && + for + if + || + while + 2 (match à 3 bras) + if (closure) = 10
         assert_eq!(cc(src, Lang::Rust), vec![("simple".into(), 1), ("branchy".into(), 10), ("method".into(), 2)]);
+        // `match` premier point de décision : le −1 du `match` ne doit pas
+        // être absorbé par le plancher à 1 (1 − 1 + 2 bras = 2, pas 3).
+        let first = "fn f(x:u8)->u8 { match x { 0 => 1, _ => 2 } }";
+        assert_eq!(cc(first, Lang::Rust), vec![("f".into(), 2)]);
     }
 
     #[test]

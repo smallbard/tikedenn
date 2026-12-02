@@ -5,7 +5,8 @@
 
 use crate::agent_log;
 use crate::client::{status_of, Client, Next};
-use crate::config::{tail_file, Config};
+use crate::config::Config;
+use crate::redact;
 use crate::deploy;
 use crate::git::{self, base_branch, find_local_repo, git, remote_branch_exists};
 use crate::render::task_markdown;
@@ -239,6 +240,11 @@ const STATUS_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Intervalle de la boucle de surveillance de l'agent.
 const WATCH_TICK: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
 
+/// Indication pour lire le journal complet d'un agent, jamais recopié sur le tableau.
+pub fn agent_log_hint(id: i64) -> String {
+    format!("full log: `tkd logs {id}` on the worker's machine")
+}
+
 fn last_log_id(task: &TaskDetail) -> i64 {
     task.log.iter().map(|l| l.id).max().unwrap_or(0)
 }
@@ -431,7 +437,7 @@ pub(crate) fn run_agent(
     // dossier temporaire vidé.
     let leftovers = taskenv::stop_leftovers(wt);
     if !leftovers.is_empty() {
-        let list = taskenv::describe(&leftovers);
+        let list = redact::redact(&taskenv::describe(&leftovers));
         println!("[#{id}] stopped {} process(es) left running by the agent:\n{list}", leftovers.len());
         let _ = ctx.client.comment(
             id,
@@ -548,7 +554,11 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
         if dirty {
             note.push_str(&format!(" Uncommitted changes remain in {}.", wt.display()));
         }
-        note.push_str(&format!("\n\nLast output:\n```\n{}\n```", tail_file(&log_path, 40, 4000)));
+        note.push_str(&format!(
+            "\n\nLast output (secrets masked; {}):\n```\n{}\n```",
+            agent_log_hint(id),
+            redact::log_excerpt(&log_path, 40, 4000)
+        ));
         // Limite d'utilisation, ou échec immédiat sans rien produire : rien à
         // relire, la tâche retourne en todo (le worktree est conservé) et le
         // worker suspend les agents au lieu de vider la file.
@@ -565,8 +575,9 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
                 None => format!("The agent ({agent}) stopped right after starting, without producing anything."),
             };
             let note = format!(
-                "{why} Back to todo; the worker pauses agents for about {minutes} min.\n\nLast output:\n```\n{}\n```",
-                tail_file(&log_path, 15, 1500)
+                "{why} Back to todo; the worker pauses agents for about {minutes} min.\n\nLast output (secrets masked; {}):\n```\n{}\n```",
+                agent_log_hint(id),
+                redact::log_excerpt(&log_path, 15, 1500)
             );
             ctx.client.release(id, Some("todo"), Some(&note))?;
             eprintln!("[#{id}] {why} Back to todo; agents paused for about {minutes} min.");

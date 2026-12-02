@@ -9,6 +9,7 @@ mod config;
 mod deploy;
 mod git;
 mod logs;
+mod redact;
 mod render;
 mod taskenv;
 mod worker;

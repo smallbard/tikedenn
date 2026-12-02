@@ -11,7 +11,10 @@ use axum::{
     Form,
 };
 use axum_extra::extract::cookie::{Cookie, SameSite, SignedCookieJar};
+use rand::RngCore;
+use rusqlite::Connection;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
 pub struct CurrentUser {
@@ -22,10 +25,65 @@ pub struct CurrentUser {
     pub to_review: i64,
 }
 
-/// Utilisateur courant d'après le cookie de session signé (uid).
+/// Nom du cookie de session (jeton aléatoire, voir `sessions` dans db.rs).
+/// L'ancien cookie `uid` (id utilisateur) n'est plus lu.
+const SESSION_COOKIE: &str = "sid";
+
+/// Durée de vie d'une session : au-delà, il faut se reconnecter.
+pub const SESSION_DAYS: i64 = 30;
+
+/// SHA-256 (hex) d'un jeton de session : seul ce hachage est stocké.
+fn hash_session_token(token: &str) -> String {
+    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Crée une session pour `uid` et renvoie son jeton (32 octets aléatoires en
+/// hexadécimal). Les sessions expirées de tous les comptes sont purgées au
+/// passage.
+pub fn create_session(conn: &Connection, uid: i64) -> rusqlite::Result<String> {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    conn.execute("DELETE FROM sessions WHERE expires_at <= datetime('now')", [])?;
+    conn.execute(
+        "INSERT INTO sessions (token_hash, user_id, expires_at)
+         VALUES (?1, ?2, datetime('now', ?3))",
+        rusqlite::params![hash_session_token(&token), uid, format!("+{SESSION_DAYS} days")],
+    )?;
+    Ok(token)
+}
+
+/// Id du compte de la session `token`, si elle existe et n'a pas expiré.
+pub fn session_user(conn: &Connection, token: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > datetime('now')",
+        [hash_session_token(token)],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Révoque toutes les sessions du compte `uid`, sauf celle de jeton `keep`
+/// (la session de l'auteur du changement, s'il modifie son propre compte).
+pub fn revoke_sessions(conn: &Connection, uid: i64, keep: Option<&str>) -> rusqlite::Result<usize> {
+    let keep = keep.map(hash_session_token).unwrap_or_default();
+    conn.execute(
+        "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+        rusqlite::params![uid, keep],
+    )
+}
+
+/// Jeton de session porté par le cookie signé, s'il y en a un.
+pub fn session_token(jar: &SignedCookieJar) -> Option<String> {
+    jar.get(SESSION_COOKIE).map(|c| c.value().to_string())
+}
+
+/// Utilisateur courant d'après le cookie de session signé : la session doit
+/// exister côté serveur et ne pas avoir expiré.
 pub fn current_user(state: &AppState, jar: &SignedCookieJar) -> Option<CurrentUser> {
-    let uid: i64 = jar.get("uid")?.value().parse().ok()?;
+    let token = session_token(jar)?;
     let conn = state.db.get().ok()?;
+    let uid = session_user(&conn, &token)?;
     conn.query_row(
         "SELECT id, username, is_admin, (SELECT COUNT(*) FROM tasks WHERE status = 'review')
          FROM users WHERE id = ?1",
@@ -52,17 +110,28 @@ pub fn hash_password(password: &str) -> Option<String> {
         .map(|h| h.to_string())
 }
 
-fn session_cookie(uid: i64) -> Cookie<'static> {
-    let mut b = Cookie::build(("uid", uid.to_string()))
+fn session_cookie(token: String) -> Cookie<'static> {
+    let mut b = Cookie::build((SESSION_COOKIE, token))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
-        .permanent();
+        .max_age(time::Duration::days(SESSION_DAYS));
     // En production (derrière TLS), définir COOKIE_SECURE=1 dans le service.
     if std::env::var("COOKIE_SECURE").is_ok() {
         b = b.secure(true);
     }
     b.build()
+}
+
+/// Ouvre une session pour `uid` et pose son cookie avant de rediriger.
+fn start_session(
+    conn: &Connection,
+    jar: SignedCookieJar,
+    uid: i64,
+    next: &Option<String>,
+) -> Option<Response> {
+    let token = create_session(conn, uid).ok()?;
+    Some((jar.add(session_cookie(token)), auth_redirect(next)).into_response())
 }
 
 #[derive(Template)]
@@ -164,12 +233,8 @@ pub async fn register(
         "INSERT INTO users (username, email, pass_hash) VALUES (?1, ?2, ?3)",
         rusqlite::params![username, email, hash],
     ) {
-        Ok(_) => {
-            let uid = conn.last_insert_rowid();
-            let jar = jar.add(session_cookie(uid));
-            let target = auth_redirect(&f.next);
-            (jar, target).into_response()
-        }
+        Ok(_) => start_session(&conn, jar, conn.last_insert_rowid(), &f.next)
+            .unwrap_or_else(|| fail("Internal error.")),
         Err(_) => fail("This username or e-mail is already taken."),
     }
 }
@@ -218,13 +283,19 @@ pub async fn login(
     {
         return fail();
     }
-    let jar = jar.add(session_cookie(uid));
-    let target = auth_redirect(&f.next);
-    (jar, target).into_response()
+    start_session(&conn, jar, uid, &f.next).unwrap_or_else(fail)
 }
 
-pub async fn logout(jar: SignedCookieJar) -> Response {
-    let jar = jar.remove(Cookie::from("uid"));
+/// Déconnexion : la session est supprimée côté serveur (le cookie, même
+/// conservé, ne vaut plus rien), puis le cookie est effacé.
+pub async fn logout(State(state): State<AppState>, jar: SignedCookieJar) -> Response {
+    if let (Some(token), Ok(conn)) = (session_token(&jar), state.db.get()) {
+        let _ = conn.execute(
+            "DELETE FROM sessions WHERE token_hash = ?1",
+            [hash_session_token(&token)],
+        );
+    }
+    let jar = jar.remove(Cookie::from(SESSION_COOKIE)).remove(Cookie::from("uid"));
     (jar, Redirect::to("/login")).into_response()
 }
 
@@ -240,5 +311,80 @@ mod tests {
         assert!(!is_local_path("/\\evil.com"));
         assert!(!is_local_path("https://evil.com"));
         assert!(!is_local_path(""));
+    }
+
+    fn setup() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::init_app_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (username, email, pass_hash) VALUES ('a', 'a@x', 'h'), ('b', 'b@x', 'h');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn sessions_are_random_hashed_and_bound_to_their_user() {
+        let conn = setup();
+        let t1 = create_session(&conn, 1).unwrap();
+        let t2 = create_session(&conn, 1).unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(t1.len(), 64);
+        assert_eq!(session_user(&conn, &t1), Some(1));
+        assert_eq!(session_user(&conn, &t2), Some(1));
+        assert_eq!(session_user(&conn, "forged"), None);
+        // Seul le hachage est stocké.
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [&t1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    #[test]
+    fn sessions_expire() {
+        let conn = setup();
+        let t = create_session(&conn, 1).unwrap();
+        let expires: String = conn
+            .query_row("SELECT expires_at FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        let expected: String = conn
+            .query_row("SELECT datetime('now', ?1)", [format!("+{SESSION_DAYS} days")], |r| r.get(0))
+            .unwrap();
+        assert!(expires <= expected && expires > "2000".to_string());
+        conn.execute("UPDATE sessions SET expires_at = datetime('now', '-1 second')", []).unwrap();
+        assert_eq!(session_user(&conn, &t), None);
+        // Purge des sessions expirées à la création suivante.
+        create_session(&conn, 2).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn password_change_revokes_the_sessions_of_the_account_only() {
+        let conn = setup();
+        let a1 = create_session(&conn, 1).unwrap();
+        let a2 = create_session(&conn, 1).unwrap();
+        let b = create_session(&conn, 2).unwrap();
+        // L'administrateur change son propre mot de passe : il garde sa session.
+        assert_eq!(revoke_sessions(&conn, 1, Some(&a2)).unwrap(), 1);
+        assert_eq!(session_user(&conn, &a1), None);
+        assert_eq!(session_user(&conn, &a2), Some(1));
+        assert_eq!(revoke_sessions(&conn, 1, None).unwrap(), 1);
+        assert_eq!(session_user(&conn, &a2), None);
+        assert_eq!(session_user(&conn, &b), Some(2));
+    }
+
+    #[test]
+    fn a_deleted_account_session_never_opens_another_account() {
+        let conn = setup();
+        let b = create_session(&conn, 2).unwrap();
+        conn.execute("DELETE FROM users WHERE id = 2", []).unwrap();
+        assert_eq!(session_user(&conn, &b), None);
+        // Le compte suivant ne réutilise pas l'id 2 (le plus grand).
+        conn.execute("INSERT INTO users (username, email, pass_hash) VALUES ('c', 'c@x', 'h')", [])
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 3);
+        assert_eq!(session_user(&conn, &b), None);
     }
 }

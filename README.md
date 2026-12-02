@@ -46,7 +46,7 @@ and cannot move a task to or from a project reserved for humans
 
 ## Web app (`site/`)
 
-- **Registered users only** (signed session cookie, Argon2). Public pages: the
+- **Registered users only** (Argon2; server-side sessions that expire after 30 days and are revoked on logout, password reset or account deletion). Public pages: the
   presentation (`/`), `/login`, `/logout`, and `/register` unless
   `REGISTRATION=0`.
 - **Administration**: on first start, an `admin` account is created with a

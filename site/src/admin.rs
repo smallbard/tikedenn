@@ -9,7 +9,9 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::auth::{hash_password, CurrentUser};
+use axum_extra::extract::cookie::SignedCookieJar;
+
+use crate::auth::{hash_password, revoke_sessions, session_token, CurrentUser};
 use crate::web::{redirect_with_error, render, AppError, AppResult};
 use crate::AppState;
 
@@ -84,9 +86,9 @@ pub async fn users(
     }))
 }
 
-/// Supprime un utilisateur (tokens en cascade ; ses tâches restent sur le
-/// tableau partagé, sans créateur). L'administrateur ne
-/// peut pas se supprimer.
+/// Supprime un utilisateur (tokens et sessions en cascade ; ses tâches
+/// restent sur le tableau partagé, sans créateur). L'id n'est jamais
+/// réattribué (AUTOINCREMENT). L'administrateur ne peut pas se supprimer.
 pub async fn delete_user(
     State(state): State<AppState>,
     Extension(admin): Extension<CurrentUser>,
@@ -104,9 +106,12 @@ pub struct PasswordForm {
 }
 
 /// Définit un nouveau mot de passe (l'administrateur peut le faire pour tout
-/// compte, y compris le sien).
+/// compte, y compris le sien) et révoque les sessions ouvertes du compte —
+/// sauf celle de l'administrateur qui change son propre mot de passe.
 pub async fn set_password(
     State(state): State<AppState>,
+    Extension(admin): Extension<CurrentUser>,
+    jar: SignedCookieJar,
     Path(id): Path<i64>,
     Form(f): Form<PasswordForm>,
 ) -> AppResult {
@@ -119,9 +124,14 @@ pub async fn set_password(
     }
     let hash = hash_password(password)
         .ok_or_else(|| AppError::Internal("password hashing failed".into()))?;
-    state.conn()?.execute(
+    let mut conn = state.conn()?;
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE users SET pass_hash = ?1 WHERE id = ?2",
         rusqlite::params![hash, id],
     )?;
+    let keep = if id == admin.id { session_token(&jar) } else { None };
+    revoke_sessions(&tx, id, keep.as_deref())?;
+    tx.commit()?;
     Ok(Redirect::to("/admin/users").into_response())
 }

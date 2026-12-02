@@ -29,7 +29,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Config {
@@ -201,11 +201,6 @@ impl Config {
 
 /// Dernières lignes d'un fichier texte (journal d'un agent, de publish…),
 /// limitées à `max_chars` caractères.
-pub fn tail_file(path: &Path, lines: usize, max_chars: usize) -> String {
-    let content = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    tail(&content, lines, max_chars)
-}
-
 pub fn tail(content: &str, lines: usize, max_chars: usize) -> String {
     let all: Vec<&str> = content.lines().collect();
     let text = all[all.len().saturating_sub(lines)..].join("\n");

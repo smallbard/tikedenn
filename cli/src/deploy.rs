@@ -8,10 +8,10 @@
 //! Seul le commit approuvé (`approved_sha`) est mergé : si la branche a
 //! bougé depuis l'approbation, la tâche revient en revue sans rien merger.
 
-use crate::config::tail_file;
 use crate::git::{self, base_branch, git, git_ok, remote_branch_exists};
+use crate::redact;
 use crate::render::task_markdown;
-use crate::worker::{log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome};
+use crate::worker::{agent_log_hint, log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -62,7 +62,6 @@ fn check_approved<'a>(branch: &str, approved: &'a str, remote_head: &str) -> Res
 /// Résultat d'un déploiement réussi.
 struct Deployed {
     summary: String,
-    publish_log: Option<String>,
 }
 
 /// Merge la branche de la tâche dans la base, dans un worktree détaché
@@ -121,8 +120,14 @@ fn merge_and_push(ctx: &Ctx, task: &TaskDetail, repo: &Path, base: &str, dry_run
     unreachable!()
 }
 
-/// Lance `publish <nom> --repo <dir>` et renvoie la fin de son log.
-fn publish(ctx: &Ctx, id: i64, name: &str, dir: &Path) -> Result<String> {
+/// Indication pour lire un journal localement : il n'est jamais recopié sur le
+/// tableau (la sortie de `publish` décrit l'hôte de publication).
+fn deploy_log_hint(id: i64) -> String {
+    format!("full output: `tkd logs {id} --deploy` on the worker's machine")
+}
+
+/// Lance `publish <nom> --repo <dir>`. Sa sortie reste dans le journal local.
+fn publish(ctx: &Ctx, id: i64, name: &str, dir: &Path) -> Result<()> {
     let cmd = &ctx.cfg.worker.publish_command;
     if cmd.is_empty() {
         bail!("No publish command configured.");
@@ -139,11 +144,10 @@ fn publish(ctx: &Ctx, id: i64, name: &str, dir: &Path) -> Result<String> {
         .stderr(log)
         .status()
         .with_context(|| format!("Could not run {}", cmd[0]))?;
-    let tail = tail_file(&log_path, 150, 15_000);
     if !status.success() {
-        bail!("`{} {name}` failed ({status}).\n\n```\n{tail}\n```", cmd.join(" "));
+        bail!("`{} {name}` failed ({status}); {}.", cmd.join(" "), deploy_log_hint(id));
     }
-    Ok(tail)
+    Ok(())
 }
 
 fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run: bool) -> Result<Deployed> {
@@ -162,7 +166,6 @@ fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run:
     } else {
         format!("Merged `{branch}` into `{base}` ({head}) and pushed.")
     };
-    let mut publish_log = None;
     let name = project.publish_name.trim();
     if !name.is_empty() && !dry_run {
         // Publication depuis le clone de l'utilisateur s'il est propre et sur
@@ -173,11 +176,10 @@ fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run:
         } else {
             wt.clone()
         };
-        let log = publish(ctx, id, name, &dir).map_err(|e| {
+        publish(ctx, id, name, &dir).map_err(|e| {
             anyhow::anyhow!("The code was merged into `{base}` ({head}) but publishing failed: {e:#}")
         })?;
-        summary.push_str(&format!(" Published with `publish {name}`."));
-        publish_log = Some(log);
+        summary.push_str(&format!(" Published with `publish {name}` ({}).", deploy_log_hint(id)));
     } else if !name.is_empty() {
         summary.push_str(&format!(" Would publish with `publish {name}`."));
     }
@@ -192,7 +194,7 @@ fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run:
             let _ = git(repo, &["branch", "-D", branch]);
         }
     }
-    Ok(Deployed { summary, publish_log })
+    Ok(Deployed { summary })
 }
 
 /// Consigne donnée à l'agent pour rebaser la branche d'une tâche approuvée.
@@ -252,7 +254,7 @@ fn rebase_with_agent(ctx: &Ctx, agent: &str, task: &TaskDetail, project: &Projec
     println!("[#{id}] merge conflict: asking {agent} to rebase `{branch}` on `{base}`");
     let announce = format!("Merge conflict with `{base}`: the worker asked {agent} to rebase `{branch}`");
     let (outcome, log_path, _limit) = run_agent(ctx, agent, id, &wt, &rebase_prompt(task, c), "deploy", &announce)?;
-    let tail = tail_file(&log_path, 30, 3000);
+    let tail = redact::log_excerpt(&log_path, 30, 3000);
     let what = match &outcome {
         Outcome::Lost(reason) => bail!("the task was taken over ({reason})."),
         Outcome::Stopped(reason) => bail!("the agent was stopped: {reason}."),
@@ -262,7 +264,7 @@ fn rebase_with_agent(ctx: &Ctx, agent: &str, task: &TaskDetail, project: &Projec
     if operation_in_progress(&wt) {
         let _ = git(&wt, &["rebase", "--abort"]);
         let _ = git(&wt, &["merge", "--abort"]);
-        bail!("{agent} {what} with the rebase unfinished.\n\nLast output:\n```\n{tail}\n```");
+        bail!("{agent} {what} with the rebase unfinished.\n\nLast output (secrets masked; {}):\n```\n{tail}\n```", agent_log_hint(id));
     }
     git::fetch(&wt)?;
     let has_base = |rev: &str| git_ok(&wt, &["merge-base", "--is-ancestor", &format!("origin/{base}"), rev]);
@@ -273,12 +275,13 @@ fn rebase_with_agent(ctx: &Ctx, agent: &str, task: &TaskDetail, project: &Projec
         git::fetch(&wt)?;
     }
     if !has_base(&remote) {
-        bail!("{agent} {what} without rebasing `{branch}` on `{base}`.\n\nLast output:\n```\n{tail}\n```");
+        bail!("{agent} {what} without rebasing `{branch}` on `{base}`.\n\nLast output (secrets masked; {}):\n```\n{tail}\n```", agent_log_hint(id));
     }
     let head = git(&wt, &["rev-parse", "--short", &remote])?;
     Ok(format!(
         "{agent} rebased `{branch}` on `{base}` and pushed it ({head}). Review the conflict resolution in the diff, \
-         then approve again to deploy.\n\nAgent report (end of its log):\n```\n{tail}\n```"
+         then approve again to deploy.\n\nAgent report (end of its log, secrets masked; {}):\n```\n{tail}\n```",
+        agent_log_hint(id)
     ))
 }
 
@@ -297,11 +300,7 @@ pub fn deploy_and_report(ctx: &Ctx, task: TaskDetail, project: &Project, repo: &
             if dry_run {
                 ctx.client.release(id, None, Some(&d.summary)).map(|_| ())
             } else {
-                let log = d
-                    .publish_log
-                    .map(|l| ctx.client.comment(id, &format!("publish output (tail):\n{l}"), "deploy"))
-                    .unwrap_or(Ok(()));
-                log.and_then(|_| ctx.client.move_to(id, "done", Some(&d.summary)).map(|_| ()))
+                ctx.client.move_to(id, "done", Some(&d.summary)).map(|_| ())
             }
         }
         Err(e) => {

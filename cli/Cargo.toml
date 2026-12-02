@@ -9,6 +9,7 @@ description = "CLI Tikedenn pour les agents (Claude Code, pi) : tâches, prise e
 tikedenn-common = { path = "../common" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

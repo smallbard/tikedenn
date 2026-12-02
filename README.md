@@ -24,7 +24,8 @@ draft ──human──▶ todo ──agent──▶ progress ──agent──�
   (refused — back to review — if the branch no longer points to it: commits
   pushed after the approval were not reviewed), pushes, then
   runs `publish <name>`; success → **done**, failure → back to review with the
-  log. On a **merge conflict**, the project's agent is first asked to rebase
+  exit status (the publish output, which describes the publication host, is
+  never copied to the board: `tkd logs <id> --deploy` on the worker's machine). On a **merge conflict**, the project's agent is first asked to rebase
   the branch onto the base (conflict resolution, tests, push
   `--force-with-lease`); the task then goes back to review with its report, so
   that the resolution is read before approving again.
@@ -185,11 +186,16 @@ repository, `tkd next` and `tkd list` are limited to the project whose
 4. Deploys approved tasks: `--no-ff` merge of the approved commit (the
    remote branch must still point to it) in a detached worktree, push of
    the base, `publish <name> --repo <folder>` (the user's clone if it is
-   clean and on the base, otherwise the worktree), publish log attached to
-   the task. Merge conflict: the rebase is handed to the agent (task
+   clean and on the base, otherwise the worktree); the publish log stays
+   local (`tkd logs <id> --deploy`), only the outcome goes to the task. Merge conflict: the rebase is handed to the agent (task
    worktree, reset to the approved branch), checked by the worker (the pushed
    branch must contain the base; it pushes a local unpushed rebase itself),
    then back to review with the report or the failure.
+   Excerpts of an agent's log posted to the board (end of the log when it
+   stops without submitting, rebase report) are short and have their secrets
+   masked: API tokens, private keys, JWTs, `PASSWORD=` / `KEY=` values and
+   `env` output, URL credentials, `Bearer` headers, IP addresses,
+   `user@host`. The full log stays local: `tkd logs <id>`.
 5. Keeps the machine clean: each agent gets `<worktree>/.tikedenn-tmp` as its
    temporary folder (`TIKEDENN_TMP`, `TMPDIR`; ignored by git, emptied at the
    end of the session) instead of `/tmp`, and `<worktree>/.tikedenn-cache` for

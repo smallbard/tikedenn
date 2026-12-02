@@ -192,8 +192,9 @@ fn severity_rank(s: &str) -> u8 {
     }
 }
 
-/// Fichiers jamais analysés (verrous de dépendances, minifiés).
-fn skipped_file(path: &str) -> bool {
+/// Fichiers jamais analysés (verrous de dépendances, minifiés, dépendances
+/// vendorisées) : générés, aussi repliés par défaut dans le diff.
+pub fn generated_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.contains(".min.")
         || name.ends_with(".lock")
@@ -288,7 +289,7 @@ const MAX_FINDINGS: usize = 100;
 pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
     let mut out = vec![];
     let mut seen = HashSet::new();
-    for f in files.iter().filter(|f| !f.ignored && !skipped_file(&f.path)) {
+    for f in files.iter().filter(|f| !f.ignored && !generated_file(&f.path)) {
         let lang = lang_of(&f.path);
         for (n, text) in &f.lines {
             if text.len() > 1000 || text.contains("nosec") || text.contains("sast-ignore") || text.contains("NOSONAR") {

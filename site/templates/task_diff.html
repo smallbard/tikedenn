@@ -169,15 +169,17 @@
 <section class="tab-panel" data-panel="diff"{% if quality.is_some() %} hidden{% endif %}>
 <p class="empty">{{ files.len() }} file(s) changed.</p>
 {% for f in files %}
-<details class="diff-file" id="file-{{ loop.index0 }}"{% if loop.index == 1 %} open{% endif %}>
+<details class="diff-file" id="file-{{ loop.index0 }}"{% if loop.index == 1 && !f.generated %} open{% endif %}>
   <summary>
-    {{ f.path }}
+    {{ f.path }}{% if f.generated %} <span class="diff-generated" title="Lockfile or generated file: collapsed by default">generated</span>{% endif %}
     <span class="diff-stats">
       <span class="diff-add-n">+{{ f.added }}</span> <span class="diff-del-n">−{{ f.deleted }}</span>
     </span>
   </summary>
   {% if f.binary %}
   <p class="empty">Binary file differs.</p>
+  {% else if let Some(msg) = f.too_large %}
+  <p class="empty diff-too-large">{{ msg }}</p>
   {% else %}
   <pre class="diff">{% for l in f.lines %}<span class="diff-{{ l.kind }}"{% if let Some(n) = l.new_no %} data-n="{{ n }}"{% endif %}>{{ l.html|safe }}</span>{% endfor %}</pre>
   {% endif %}

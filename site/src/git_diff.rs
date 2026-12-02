@@ -44,7 +44,34 @@ pub struct DiffFile {
     pub added: usize,
     pub deleted: usize,
     pub binary: bool,
+    /// Verrou de dépendances ou fichier généré : replié par défaut.
+    pub generated: bool,
+    /// Diff non affiché car trop gros (message expliquant la limite).
+    pub too_large: Option<String>,
     pub lines: Vec<DiffLine>,
+}
+
+/// Erreur du calcul de diff : statut HTTP de la page et message affiché.
+/// Les erreurs dues au dépôt ou à la tâche (branche non poussée, base
+/// introuvable, authentification, serveur git injoignable) ne sont pas des
+/// 500 : 404 / 422 / 502 avec un message explicite.
+#[derive(Debug)]
+pub struct DiffError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl DiffError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        DiffError { status, message: message.into() }
+    }
+}
+
+/// Erreur interne (lecture du dépôt en cache…) : 500.
+impl From<String> for DiffError {
+    fn from(message: String) -> Self {
+        DiffError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
 }
 
 #[derive(Template)]
@@ -93,8 +120,14 @@ struct Colored {
 }
 
 /// Lignes d'un patch texte, lignes ajoutées (numéro dans la nouvelle
-/// version, texte) et nombre de lignes supprimées.
-fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, Vec<(usize, String)>, usize), String> {
+/// version, texte) et nombre de lignes supprimées. Sans `render`, seules les
+/// lignes ajoutées et le décompte sont produits (diff trop gros pour être
+/// affiché, mais encore analysé).
+fn patch_lines(
+    patch: &Patch,
+    colored: &Colored,
+    render: bool,
+) -> Result<(Vec<DiffLine>, Vec<(usize, String)>, usize), String> {
     let mut lines = vec![];
     let mut added = vec![];
     let mut deleted = 0;
@@ -121,6 +154,9 @@ fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, Vec<(
                 ' ' | '=' | '>' | '<' => "ctx",
                 _ => "hdr",
             };
+            if !render {
+                continue;
+            }
             let pick = |v: &Vec<String>, n: Option<u32>| n.and_then(|n| v.get(n as usize - 1)).cloned();
             let html = match kind {
                 "del" => pick(&colored.old, line.old_lineno()),
@@ -137,6 +173,42 @@ fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, Vec<(
 
 /// Octets de sources coloriés au plus par affichage du diff.
 const HIGHLIGHT_BUDGET: usize = 2 * 1024 * 1024;
+/// Taille maximale du patch d'un fichier affiché ; au-delà, « diff too
+/// large » (un fichier généré de 50 Mo ne doit pas produire une page géante).
+const DIFF_FILE_MAX_BYTES: usize = 512 * 1024;
+/// Taille totale maximale des patchs affichés sur la page.
+const DIFF_TOTAL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Au-delà, le patch d'un fichier non affiché n'est pas non plus analysé
+/// (sécurité) : seul le nombre de lignes est donné.
+const DIFF_ANALYZED_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Taille lisible (Kio / Mio).
+fn human_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KiB", bytes.div_ceil(1024))
+    }
+}
+
+/// Le patch d'un fichier (`size` octets) est-il affiché, sachant qu'il reste
+/// `remaining` octets pour la page ? Sinon, message « diff too large ».
+fn display_limit(size: usize, remaining: usize) -> Option<String> {
+    if size > DIFF_FILE_MAX_BYTES {
+        Some(format!(
+            "Diff too large to display ({}, limit {} per file).",
+            human_size(size),
+            human_size(DIFF_FILE_MAX_BYTES)
+        ))
+    } else if size > remaining {
+        Some(format!(
+            "Diff too large to display: the page limit ({} for the whole diff) is reached.",
+            human_size(DIFF_TOTAL_MAX_BYTES)
+        ))
+    } else {
+        None
+    }
+}
 
 /// Colore les deux versions d'un fichier, jusqu'à la dernière ligne que le
 /// patch affiche.
@@ -285,10 +357,59 @@ fn cache_root() -> PathBuf {
 }
 
 /// Verrou par projet : deux diffs simultanés ne fetchent pas le même cache.
+/// Il ne couvre que le fetch et la lecture des refs : les objets lus ensuite
+/// (arbres, blobs) ne sont jamais supprimés par un fetch concurrent.
 fn project_lock(project_id: i64) -> Arc<Mutex<()>> {
     static LOCKS: Mutex<Option<HashMap<i64, Arc<Mutex<()>>>>> = Mutex::new(None);
     let mut guard = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).entry(project_id).or_default().clone()
+}
+
+/// Délai de connexion au serveur git.
+const GIT_CONNECT_TIMEOUT_MS: i32 = 15_000;
+/// Délai d'inactivité (lecture / écriture) du serveur git : un remote muet
+/// ne bloque pas le verrou du projet ni un thread du pool bloquant.
+const GIT_SERVER_TIMEOUT_MS: i32 = 30_000;
+/// Durée maximale d'un fetch, même si le serveur envoie des données au
+/// compte-gouttes.
+const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Délais réseau de libgit2 (options globales), fixés une fois avant le
+/// premier fetch.
+fn init_git_timeouts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: appelé une seule fois, avant tout fetch de ce processus
+        // (seul usage réseau de libgit2).
+        unsafe {
+            if let Err(e) = git2::opts::set_server_connect_timeout_in_milliseconds(GIT_CONNECT_TIMEOUT_MS) {
+                eprintln!("[tikedenn] libgit2: délai de connexion non fixé: {e}");
+            }
+            if let Err(e) = git2::opts::set_server_timeout_in_milliseconds(GIT_SERVER_TIMEOUT_MS) {
+                eprintln!("[tikedenn] libgit2: délai serveur non fixé: {e}");
+            }
+        }
+    });
+}
+
+/// Message (et statut) d'un fetch échoué : erreur du serveur git ou du
+/// réseau, donc 502 et non 500.
+fn fetch_error(repo_url: &str, e: &git2::Error, deadline_hit: bool) -> DiffError {
+    let message = if deadline_hit {
+        format!("Fetching {repo_url} took too long (over {} s).", FETCH_DEADLINE.as_secs())
+    } else {
+        match e.code() {
+            git2::ErrorCode::Auth => format!(
+                "Authentication failed for {repo_url}: check the project's access token ({e})."
+            ),
+            git2::ErrorCode::Timeout => format!("The git server {repo_url} did not respond in time ({e})."),
+            _ if e.class() == git2::ErrorClass::Http && e.message().contains("401") => format!(
+                "Authentication failed for {repo_url}: check the project's access token ({e})."
+            ),
+            _ => format!("Could not fetch {repo_url}: {e}"),
+        }
+    };
+    DiffError::new(StatusCode::BAD_GATEWAY, message)
 }
 
 /// Ouvre (ou crée) le dépôt nu en cache du projet, avec `origin` pointant
@@ -324,13 +445,15 @@ fn fetch_cache(
     repo_url: &str,
     token: &str,
     progress: Option<&Progress>,
-) -> Result<Repository, String> {
+) -> Result<Repository, DiffError> {
     // SSRF : l'hôte (après résolution DNS) ne doit pas être interne, même si
     // l'URL a été saisie avant ce contrôle ou si le DNS a changé depuis.
     // git2 n'a que le transport https : URL ssh convertie (hébergeurs connus)
     // ou refusée avec un message explicite.
-    let repo_url = &fetch_url(repo_url)?;
-    crate::repo_guard::check_repo_host_blocking(repo_url)?;
+    let repo_url = &fetch_url(repo_url).map_err(|m| DiffError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    crate::repo_guard::check_repo_host_blocking(repo_url)
+        .map_err(|m| DiffError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    init_git_timeouts();
     let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
     {
         let mut remote = repo
@@ -350,25 +473,30 @@ fn fetch_cache(
                 Cred::userpass_plaintext("x-access-token", &tok)
             });
         }
-        if let Some(progress) = progress {
-            // Avancement du téléchargement (objets reçus puis deltas
-            // indexés) ; renvoyer false interrompt le fetch.
-            cbs.transfer_progress(move |stats| {
-                let total = stats.total_objects() + stats.total_deltas();
-                if total > 0 {
-                    let done = stats.received_objects() + stats.indexed_deltas();
-                    progress.set(Stage::Fetching, done as f32 / total as f32);
-                }
-                !progress.is_cancelled()
-            });
-        }
+        // Avancement du téléchargement (objets reçus puis deltas indexés) ;
+        // renvoyer false interrompt le fetch (annulation ou délai dépassé).
+        let started = std::time::Instant::now();
+        let deadline_hit = std::cell::Cell::new(false);
+        cbs.transfer_progress(|stats| {
+            if started.elapsed() > FETCH_DEADLINE {
+                deadline_hit.set(true);
+                return false;
+            }
+            let Some(progress) = progress else { return true };
+            let total = stats.total_objects() + stats.total_deltas();
+            if total > 0 {
+                let done = stats.received_objects() + stats.indexed_deltas();
+                progress.set(Stage::Fetching, done as f32 / total as f32);
+            }
+            !progress.is_cancelled()
+        });
         opts.remote_callbacks(cbs);
-        remote
-            .fetch(&["+refs/heads/*:refs/remotes/origin/*"], Some(&mut opts), None)
-            .map_err(|e| match progress {
-                Some(p) if p.is_cancelled() => diff_jobs::CANCELLED.to_string(),
-                _ => format!("Could not fetch {repo_url}: {e}"),
-            })?;
+        let fetched = remote.fetch(&["+refs/heads/*:refs/remotes/origin/*"], Some(&mut opts), None);
+        drop(opts);
+        fetched.map_err(|e| match progress {
+            Some(p) if p.is_cancelled() => DiffError::from(diff_jobs::CANCELLED.to_string()),
+            _ => fetch_error(repo_url, &e, deadline_hit.get()),
+        })?;
     }
     Ok(repo)
 }
@@ -378,10 +506,59 @@ fn fetch_cache(
 pub fn branch_head(project_id: i64, repo_url: &str, branch: &str, token: &str) -> Result<String, String> {
     let lock = project_lock(project_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = fetch_cache(project_id, repo_url, token, None)?;
+    let repo = fetch_cache(project_id, repo_url, token, None).map_err(|e| e.message)?;
     let (_, head) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
-        .ok_or_else(|| format!("Branch '{branch}' not found in the repository (not pushed yet?)."))?;
+        .ok_or_else(|| branch_missing(branch).message)?;
     Ok(head.id().to_string())
+}
+
+fn branch_missing(branch: &str) -> DiffError {
+    DiffError::new(
+        StatusCode::NOT_FOUND,
+        format!("Branch '{branch}' not found in the repository (not pushed yet?)."),
+    )
+}
+
+/// Fetch du clone en cache puis lecture des refs, sous le verrou du projet
+/// (relâché au retour) : dépôt, nom de la base, point de divergence et
+/// commit de la branche.
+fn fetch_and_resolve(
+    params: &DiffParams,
+    progress: &Progress,
+) -> Result<(Repository, String, Oid, Oid), DiffError> {
+    let DiffParams { project_id, repo_url, branch, base_pref, token } = params;
+    let (branch, base_pref) = (branch.as_str(), base_pref.as_str());
+    let lock = project_lock(*project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    progress.check()?;
+    progress.set(Stage::Fetching, 0.0);
+    let repo = fetch_cache(*project_id, repo_url, token, Some(progress))?;
+    progress.check()?;
+    let preferred = format!("refs/remotes/origin/{base_pref}");
+    let bases: Vec<(&str, &str)> = if base_pref.is_empty() {
+        vec![("main", "refs/remotes/origin/main"), ("master", "refs/remotes/origin/master")]
+    } else {
+        vec![(base_pref, preferred.as_str())]
+    };
+    let (base, base_oid, head_oid) = {
+        let (base, base_commit) = find_commit_named(&repo, &bases).ok_or_else(|| {
+            DiffError::new(
+                StatusCode::NOT_FOUND,
+                if base_pref.is_empty() {
+                    "Base branch not found (main / master).".to_string()
+                } else {
+                    format!("Base branch '{base_pref}' not found.")
+                },
+            )
+        })?;
+        let (_, head_commit) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
+            .ok_or_else(|| branch_missing(branch))?;
+        // Point de divergence : les commits arrivés sur la base depuis ne
+        // polluent pas le diff.
+        let base_oid = repo.merge_base(base_commit.id(), head_commit.id()).unwrap_or(base_commit.id());
+        (base, base_oid, head_commit.id())
+    };
+    Ok((repo, base, base_oid, head_oid))
 }
 
 /// Met à jour le clone en cache du projet et calcule le diff de `branch`
@@ -390,38 +567,14 @@ pub fn branch_head(project_id: i64, repo_url: &str, branch: &str, token: &str) -
 /// Renvoie (nom de la base, commit de la branche, fichiers).
 /// `progress` est tenu à jour à chaque étape et consulté pour l'annulation
 /// (fetch interrompu, puis vérification entre deux fichiers ou étapes).
-fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<BranchDiff, String> {
-    let DiffParams { project_id, repo_url, branch, base_pref, token } = params;
-    let (repo_url, branch, base_pref) = (repo_url.as_str(), branch.as_str(), base_pref.as_str());
-    let lock = project_lock(*project_id);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    progress.check()?;
-    progress.set(Stage::Fetching, 0.0);
-    let repo = fetch_cache(*project_id, repo_url, token, Some(progress))?;
-    progress.check()?;
+fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<BranchDiff, DiffError> {
+    // Verrou du projet relâché ici : coloration, qualité et SAST n'en ont
+    // pas besoin.
+    let (repo, base, base_oid, head_oid) = fetch_and_resolve(params, progress)?;
     progress.set(Stage::Diffing, 0.0);
-    let preferred = format!("refs/remotes/origin/{base_pref}");
-    let bases: Vec<(&str, &str)> = if base_pref.is_empty() {
-        vec![("main", "refs/remotes/origin/main"), ("master", "refs/remotes/origin/master")]
-    } else {
-        vec![(base_pref, preferred.as_str())]
-    };
-    let (base, base_commit) = find_commit_named(&repo, &bases).ok_or_else(|| {
-        if base_pref.is_empty() {
-            "Base branch not found (main / master).".to_string()
-        } else {
-            format!("Base branch '{base_pref}' not found.")
-        }
-    })?;
-    let (_, head_commit) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
-        .ok_or_else(|| format!("Branch '{branch}' not found in the repository (not pushed yet?)."))?;
-    let head = head_commit.id().to_string();
-    // Point de divergence : les commits arrivés sur la base depuis ne
-    // polluent pas le diff.
-    let base_commit = match repo.merge_base(base_commit.id(), head_commit.id()) {
-        Ok(oid) => repo.find_commit(oid).map_err(|e| format!("Could not read the merge base: {e}"))?,
-        Err(_) => base_commit,
-    };
+    let head = head_oid.to_string();
+    let head_commit = repo.find_commit(head_oid).map_err(|e| format!("Could not read the branch commit: {e}"))?;
+    let base_commit = repo.find_commit(base_oid).map_err(|e| format!("Could not read the merge base: {e}"))?;
 
     let base_tree = base_commit
         .tree()
@@ -436,6 +589,8 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
     let mut files = vec![];
     // Volume total colorié, pour garder un affichage rapide sur un gros diff.
     let mut budget = HIGHLIGHT_BUDGET;
+    // Volume restant pour les patchs affichés.
+    let mut display_left = DIFF_TOTAL_MAX_BYTES;
     let mut changed: Vec<quality::Changed> = vec![];
     let mut sast_input: Vec<sast::AddedLines> = vec![];
     // Nouvelle version et lignes ajoutées des fichiers modifiés : extraits de
@@ -451,6 +606,7 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
             .or_else(|| delta.old_file().path())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "?".to_string());
+        let generated = sast::generated_file(&path);
         // Binaire, ou patch texte indisponible : on n'affiche pas le contenu.
         let patch = match Patch::from_diff(&diff, idx) {
             Ok(Some(p)) if !delta.flags().contains(DiffFlags::BINARY) => p,
@@ -460,13 +616,27 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
                     added: 0,
                     deleted: 0,
                     binary: true,
+                    generated,
+                    too_large: None,
                     lines: vec![],
                 });
                 continue;
             }
         };
-        let colored = colorize(&repo, &patch, &path, &delta, &mut budget);
-        let (lines, added, deleted) = patch_lines(&patch, &colored)?;
+        let size = patch.size(true, true, false);
+        let too_large = display_limit(size, display_left);
+        let (lines, added, deleted) = if too_large.is_none() {
+            display_left -= size;
+            let colored = colorize(&repo, &patch, &path, &delta, &mut budget);
+            patch_lines(&patch, &colored, true)?
+        } else if size <= DIFF_ANALYZED_MAX_BYTES {
+            // Non affiché, mais ses lignes ajoutées restent analysées.
+            patch_lines(&patch, &Colored::default(), false)?
+        } else {
+            let (_, adds, dels) = patch.line_stats().map_err(|e| format!("Could not count the diff lines: {e}"))?;
+            files.push(DiffFile { path, added: adds, deleted: dels, binary: false, generated, too_large, lines: vec![] });
+            continue;
+        };
         if quality::lang_of(&path).is_some() && !added.is_empty() {
             changed.push(quality::Changed {
                 path: path.clone(),
@@ -490,6 +660,8 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
             added: added_count,
             deleted,
             binary: false,
+            generated,
+            too_large,
             lines,
         });
     }
@@ -548,15 +720,15 @@ fn diff_params(task: &TaskRow) -> Result<DiffParams, (StatusCode, &'static str)>
 
 /// Calcul du diff hors des threads du runtime async (fetch réseau + diff
 /// bloquants).
-async fn compute_blocking(params: DiffParams, progress: Arc<Progress>) -> Result<BranchDiff, String> {
+async fn compute_blocking(params: DiffParams, progress: Arc<Progress>) -> Result<BranchDiff, DiffError> {
     tokio::task::spawn_blocking(move || compute_branch_diff(&params, &progress))
         .await
-        .unwrap_or_else(|e| Err(format!("Diff task failed: {e}")))
+        .unwrap_or_else(|e| Err(format!("Diff task failed: {e}").into()))
 }
 
 /// Calculs de diff lancés depuis la fenêtre de progression.
-fn jobs() -> &'static Registry<Result<BranchDiff, String>> {
-    static JOBS: OnceLock<Registry<Result<BranchDiff, String>>> = OnceLock::new();
+fn jobs() -> &'static Registry<Result<BranchDiff, DiffError>> {
+    static JOBS: OnceLock<Registry<Result<BranchDiff, DiffError>>> = OnceLock::new();
     JOBS.get_or_init(Registry::default)
 }
 
@@ -578,10 +750,10 @@ pub async fn task_diff_page(
 ) -> AppResult {
     // Connexion rendue au pool avant le clone (qui peut durer).
     let task = fetch_one_task(&*state.conn()?, user.id, id)?;
-    let page = |task: TaskRow, status, result: Result<BranchDiff, String>| -> Response {
-        let (base, head_sha, files, quality, error) = match result {
-            Ok(d) => (d.base, d.head, d.files, Some(d.quality), None),
-            Err(e) => (String::new(), String::new(), vec![], None, Some(e)),
+    let page = |task: TaskRow, result: Result<BranchDiff, DiffError>| -> Response {
+        let (status, base, head_sha, files, quality, error) = match result {
+            Ok(d) => (StatusCode::OK, d.base, d.head, d.files, Some(d.quality), None),
+            Err(e) => (e.status, String::new(), String::new(), vec![], None, Some(e.message)),
         };
         let filter = task.project_id_or_zero();
         let mut resp = render(&TaskDiffTemplate {
@@ -600,7 +772,7 @@ pub async fn task_diff_page(
 
     let params = match diff_params(&task) {
         Ok(p) => p,
-        Err((status, msg)) => return Ok(page(task, status, Err(msg.into()))),
+        Err((status, msg)) => return Ok(page(task, Err(DiffError::new(status, msg)))),
     };
     let done = q.job.as_deref().and_then(|job| jobs().take(job, user.id, task.id));
     let result = match done {
@@ -620,8 +792,7 @@ pub async fn task_diff_page(
         }
         Err(e) => Err(e),
     };
-    let status = if result.is_ok() { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR };
-    Ok(page(task, status, result))
+    Ok(page(task, result))
 }
 
 /// Lance le calcul du diff en arrière-plan : `{"job": id}`, ou `{"job":
@@ -666,4 +837,78 @@ pub async fn cancel_diff_job(
 ) -> StatusCode {
     jobs().cancel(&job, user.id, id);
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_limits() {
+        assert_eq!(display_limit(1000, DIFF_TOTAL_MAX_BYTES), None);
+        assert_eq!(display_limit(DIFF_FILE_MAX_BYTES, DIFF_FILE_MAX_BYTES), None);
+        let per_file = display_limit(DIFF_FILE_MAX_BYTES + 1, DIFF_TOTAL_MAX_BYTES).unwrap();
+        assert!(per_file.starts_with("Diff too large"), "{per_file}");
+        assert!(per_file.contains("512 KiB per file"), "{per_file}");
+        let total = display_limit(2000, 1000).unwrap();
+        assert!(total.contains("page limit (4.0 MiB"), "{total}");
+        assert_eq!(human_size(50 * 1024 * 1024), "50.0 MiB");
+        assert_eq!(human_size(1), "1 KiB");
+    }
+
+    #[test]
+    fn fetch_errors_are_bad_gateway() {
+        let auth = git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "denied");
+        let e = fetch_error("https://h/r", &auth, false);
+        assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+        assert!(e.message.contains("Authentication failed"), "{}", e.message);
+        let timeout = git2::Error::new(git2::ErrorCode::Timeout, git2::ErrorClass::Net, "timed out");
+        assert!(fetch_error("https://h/r", &timeout, false).message.contains("did not respond in time"));
+        let other = git2::Error::from_str("boom");
+        assert!(fetch_error("https://h/r", &other, true).message.contains("took too long"));
+        assert_eq!(fetch_error("https://h/r", &other, false).status, StatusCode::BAD_GATEWAY);
+        assert_eq!(DiffError::from("x".to_string()).status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(branch_missing("b").status, StatusCode::NOT_FOUND);
+    }
+
+    /// Patch d'un fichier passant de `old` à `new` dans un dépôt nu jetable.
+    fn with_patch(old: &str, new: &str, f: impl FnOnce(&Patch)) {
+        let dir = std::env::temp_dir().join(format!("tkd-git-diff-test-{}-{}", std::process::id(), old.len()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repository::init_bare(&dir).unwrap();
+        let tree = |text: &str| {
+            let blob = repo.blob(text.as_bytes()).unwrap();
+            let mut b = repo.treebuilder(None).unwrap();
+            b.insert("a.txt", blob, 0o100644).unwrap();
+            repo.find_tree(b.write().unwrap()).unwrap()
+        };
+        let (t1, t2) = (tree(old), tree(new));
+        let diff = repo.diff_tree_to_tree(Some(&t1), Some(&t2), None).unwrap();
+        let patch = Patch::from_diff(&diff, 0).unwrap().unwrap();
+        f(&patch);
+        drop(diff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_lines_without_render_keeps_analysis() {
+        with_patch("a\nb\n", "a\nc\nd\n", |patch| {
+            let (lines, added, deleted) = patch_lines(patch, &Colored::default(), true).unwrap();
+            assert!(!lines.is_empty());
+            assert_eq!((added.len(), deleted), (2, 1));
+            let (lines, added2, deleted2) = patch_lines(patch, &Colored::default(), false).unwrap();
+            assert!(lines.is_empty());
+            assert_eq!(added2, added);
+            assert_eq!(deleted2, 1);
+            assert!(patch.size(true, true, false) > 0);
+        });
+    }
+
+    #[test]
+    fn lockfiles_are_generated() {
+        assert!(sast::generated_file("Cargo.lock"));
+        assert!(sast::generated_file("web/package-lock.json"));
+        assert!(sast::generated_file("node_modules/x/index.js"));
+        assert!(!sast::generated_file("src/main.rs"));
+    }
 }

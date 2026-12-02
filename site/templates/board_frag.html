@@ -1,7 +1,7 @@
 <!-- Rechargé toutes les 20 s (suivi du travail des agents), sauf pendant un
      glisser-déposer. -->
 <div id="board" class="board"
-     hx-get="/dashboard/board?project={{ selected_project }}"
+     hx-get="/dashboard/board?project={{ selected_project }}{% if all_done %}&amp;done=all{% endif %}"
      hx-trigger="every 20s [!document.querySelector('.dragging')]"
      hx-swap="outerHTML">
   <!-- Suspension des agents : ils finissent leurs tâches en cours, mais ne
@@ -23,12 +23,12 @@
   <!-- Mobile : une seule colonne, choisie ici (voir dashboard.html). -->
   <select class="col-picker" aria-label="Column">
     {% for c in columns %}
-    <option value="{{ c.status.value }}">{{ c.status.label }} ({{ c.tasks.len() }})</option>
+    <option value="{{ c.status.value }}">{{ c.status.label }} ({{ c.total() }})</option>
     {% endfor %}
   </select>
   {% for c in columns %}
-  <section class="col col-{{ c.status.value }}" id="col-{{ c.status.value }}" data-status="{{ c.status.value }}">
-    <header>{{ c.status.label }} <span class="count">{{ c.tasks.len() }}</span></header>
+  <section class="col col-{{ c.status.value }}" id="col-{{ c.status.value }}" data-status="{{ c.status.value }}" data-total="{{ c.total() }}">
+    <header>{{ c.status.label }} <span class="count">{{ c.total() }}</span></header>
     <div class="col-body">
       {% for task in c.tasks %}
       {% if task.first_waiting %}<div class="col-sep" title="These tasks wait for their dependencies; they are listed after them">Waiting for dependencies</div>{% endif %}
@@ -36,6 +36,11 @@
       {% else %}
       <p class="empty">No task.</p>
       {% endfor %}
+      {% if c.hidden > 0 %}
+      <a class="col-more linklike" href="/dashboard?project={{ selected_project }}&amp;done=all#col-done" title="Only the {{ c.tasks.len() }} most recently done tasks are shown">Show all {{ c.total() }} done tasks</a>
+      {% else if all_done && c.over_done_limit() %}
+      <a class="col-more linklike" href="/dashboard?project={{ selected_project }}#col-done">Show only the last {{ crate::board::DONE_LIMIT }}</a>
+      {% endif %}
     </div>
   </section>
   {% endfor %}

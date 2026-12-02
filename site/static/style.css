@@ -186,6 +186,8 @@ button:hover { filter: brightness(1.1); }
 .card.task.dragging { opacity: 0.4; }
 .col.drag-over { outline: 2px dashed #4da3ff; outline-offset: -2px; }
 .col-body .empty { color: var(--muted); margin: 0; font-size: 0.9rem; }
+/* Colonne done limitée aux dernières tâches : lien vers la liste complète. */
+.col-body .col-more { align-self: center; font-size: 0.85rem; }
 .col-draft > header { border-top: 3px solid #8f97a8; }
 .col-todo > header { border-top: 3px solid #4da3ff; }
 .col-progress > header { border-top: 3px solid #d8a63a; }

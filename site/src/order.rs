@@ -46,7 +46,12 @@ impl Graph {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let edges: Vec<(i64, i64)> = conn
-            .prepare("SELECT task_id, depends_on FROM task_deps")?
+            // Seules les dépendances entre tâches non terminées comptent : celles
+            // des tâches done (la majorité, avec le temps) ne sont pas lues.
+            .prepare(
+                "SELECT d.task_id, d.depends_on FROM tasks t JOIN task_deps d ON d.task_id = t.id
+                 JOIN tasks o ON o.id = d.depends_on WHERE t.status != 'done' AND o.status != 'done'",
+            )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (task, dep) in edges {

@@ -124,12 +124,12 @@ pub fn op_list_tasks(
         Some(p) => Some(project_id(conn, actor, p)?),
         None => None,
     };
-    let tasks = board::fetch_tasks(conn, actor.user().id, &TaskFilter { project_id, status })?;
+    let tasks = board::fetch_tasks(conn, &TaskFilter { project_id, status, done_limit: None })?;
     Ok(tasks.iter().map(|t| t.to_summary()).collect())
 }
 
-pub fn op_get_task(conn: &Connection, actor: &Actor, id: i64) -> ApiResult<TaskDetail> {
-    find_task(conn, actor.user().id, id)?
+pub fn op_get_task(conn: &Connection, _actor: &Actor, id: i64) -> ApiResult<TaskDetail> {
+    find_task(conn, id)?
         .map(|t| t.to_detail())
         .ok_or_else(|| ApiError::not_found("Task"))
 }

@@ -141,6 +141,18 @@ pub fn init_app_schema(conn: &Connection) -> anyhow::Result<()> {
     if version < 8 {
         migrate_v8(conn)?;
     }
+    if version < 9 {
+        // Index manquants : recherches inverses des dépendances (cascades,
+        // tâches qui attendent une tâche) ; dernier changement d'état d'une
+        // tâche (`workflow::STATE_SEQ_SQL`, calculé pour chaque carte).
+        conn.execute_batch(
+            "BEGIN;
+             CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_deps(depends_on);
+             CREATE INDEX IF NOT EXISTS idx_task_log_task_kind ON task_log(task_id, kind, id);
+             PRAGMA user_version = 9;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -486,7 +498,7 @@ mod tests {
         init_app_schema(&conn).unwrap();
         let ddl = table_sql(&conn, "projects").unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 8);
+        assert_eq!(version(&conn), 9);
         assert_eq!(table_sql(&conn, "projects").unwrap(), ddl);
         assert!(!has_column(&conn, "projects", "git_token").unwrap());
     }
@@ -513,7 +525,7 @@ mod tests {
         )
         .unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 8);
+        assert_eq!(version(&conn), 9);
         assert!(has_column(&conn, "users", "is_admin").unwrap());
         assert!(has_column(&conn, "tasks", "branch").unwrap());
         assert!(table_sql(&conn, "tasks").unwrap().contains("'review'"));
@@ -586,7 +598,7 @@ mod tests {
         .unwrap();
         assert!(!table_sql(&conn, "users").unwrap().contains("AUTOINCREMENT"));
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 8);
+        assert_eq!(version(&conn), 9);
         assert!(table_sql(&conn, "users").unwrap().contains("AUTOINCREMENT"));
         let admin: bool = conn.query_row("SELECT is_admin FROM users WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert!(admin);
@@ -609,4 +621,24 @@ mod tests {
         conn.execute("INSERT INTO users (username, email, pass_hash) VALUES ('c', 'c@x', 'h')", []).unwrap();
         assert_eq!(conn.last_insert_rowid(), 3);
     }
+
+    #[test]
+    fn v9_indexes_serve_reverse_deps_and_state_seq() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_app_schema(&conn).unwrap();
+        let plan = |sql: &str| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        let deps = plan("SELECT task_id FROM task_deps WHERE depends_on = 1");
+        assert!(deps.contains("idx_task_deps_depends_on"), "{deps}");
+        let seq = plan(&format!("SELECT {} FROM tasks t", crate::workflow::STATE_SEQ_SQL));
+        assert!(seq.contains("idx_task_log_task_kind"), "{seq}");
+    }
 }
+

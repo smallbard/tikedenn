@@ -11,7 +11,8 @@ draft ──human──▶ todo ──agent──▶ progress ──agent──�
                   └───── human: "request changes" ─────┘
 ```
 
-- **draft**: task being written (human). **todo**: ready for an agent.
+- **draft**: task being written (human).
+- **todo**: ready for an agent.
 - **progress**: claimed by an agent (renewable lease, 60 min by default); an
   abandoned task (expired lease) can be taken over.
 - **review**: the agent pushed its branch and attached a report; the human

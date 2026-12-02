@@ -513,10 +513,15 @@ fn python_functions(toks: &[Tok]) -> Vec<Function> {
         })
         .collect();
     let indents: Vec<usize> = defs.iter().map(|d| d.1).collect();
-    // Fonction la plus interne contenant la ligne.
-    let innermost = |out: &[Function], line: usize| {
-        (0..out.len()).filter(|&k| out[k].start <= line && line <= out[k].end).max_by_key(|&k| out[k].start)
-    };
+    // Fonction la plus interne contenant chaque ligne : les fonctions sont
+    // triées par début et imbriquées, la plus tardive l'emporte.
+    let mut inner: Vec<Option<usize>> = vec![None; last + 1];
+    for (k, f) in out.iter().enumerate() {
+        for slot in &mut inner[f.start..=f.end] {
+            *slot = Some(k);
+        }
+    }
+    let innermost = |line: usize| inner.get(line).copied().flatten();
     // Structures ouvertes (colonne de leur ligne) : profondeur d'imbrication.
     let mut nest_stack: Vec<usize> = vec![];
     for (n, &(line, col, first)) in starts.iter().enumerate() {
@@ -524,13 +529,13 @@ fn python_functions(toks: &[Tok]) -> Vec<Function> {
         while nest_stack.last().map_or(false, |&c| c >= col) {
             nest_stack.pop();
         }
-        let Some(f) = innermost(&out, line) else { continue };
+        let Some(f) = innermost(line) else { continue };
         let nesting = nest_stack.iter().filter(|&&c| c > indents[f]).count() as u32;
         let mut last_logic = "";
         for i in first..end {
             let t = &toks[i];
             if decision(toks, i, Lang::Python) != 0 {
-                if let Some(g) = innermost(&out, t.line) {
+                if let Some(g) = innermost(t.line) {
                     out[g].complexity += 1;
                 }
             }
@@ -578,6 +583,10 @@ const WINDOW: usize = 6;
 /// En dessous, un bloc seulement « proche » (identifiants différents) n'est
 /// pas signalé : trop de faux positifs.
 const MIN_SIMILAR_LINES: usize = 8;
+/// Fenêtre présente plus souvent dans le corpus (code généré, tables
+/// répétitives) : ignorée. Borne la mémoire de l'index et le coût de
+/// l'extension des blocs.
+const MAX_OCCURRENCES: usize = 32;
 
 /// Mots-clés conservés tels quels à la normalisation (les autres
 /// identifiants deviennent `I`).
@@ -931,16 +940,31 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
         let distinct: HashSet<u64> = w.iter().map(|l| l.norm).collect();
         (distinct.len() >= 4).then(|| hash_of(&w.iter().map(|l| l.norm).collect::<Vec<_>>()))
     };
-    let mut index: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+    // Occurrences de chaque empreinte ; `None` au-delà de `MAX_OCCURRENCES`.
+    let mut index: HashMap<u64, Option<Vec<(usize, usize)>>> = HashMap::new();
     let mut hashes: Vec<Vec<Option<u64>>> = vec![];
     for (fi, f) in corpus.iter().enumerate() {
         let hs: Vec<Option<u64>> = (0..f.sig.len().saturating_sub(WINDOW - 1)).map(|s| window_hash(f, s)).collect();
         for (s, h) in hs.iter().enumerate() {
             if let Some(h) = h {
-                index.entry(*h).or_default().push((fi, s));
+                let entry = index.entry(*h).or_insert_with(|| Some(vec![]));
+                if entry.as_ref().map_or(false, |v| v.len() >= MAX_OCCURRENCES) {
+                    *entry = None;
+                }
+                if let Some(v) = entry {
+                    v.push((fi, s));
+                }
             }
         }
         hashes.push(hs);
+    }
+    // Empreintes trop fréquentes oubliées : elles ne participent à aucun bloc.
+    for hs in hashes.iter_mut() {
+        for h in hs.iter_mut() {
+            if h.map_or(false, |h| index[&h].is_none()) {
+                *h = None;
+            }
+        }
     }
 
     let mut blocks: Vec<DupBlock> = vec![];
@@ -950,35 +974,39 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
         let Some(ci) = f.changed else { continue };
         let added = &changed[ci].added;
         report.added_lines += f.sig.iter().filter(|l| added.contains(&l.line)).count();
-        // Fenêtres majoritairement ajoutées, présentes ailleurs.
-        let occ: Vec<HashSet<(usize, usize)>> = hashes[fi]
-            .iter()
-            .enumerate()
-            .map(|(s, h)| {
-                let new_lines = f.sig[s..s + WINDOW].iter().filter(|l| added.contains(&l.line)).count();
-                match h {
-                    Some(h) if new_lines * 2 >= WINDOW => index[h]
-                        .iter()
-                        .copied()
-                        .filter(|&(g, t)| g != fi || t.abs_diff(s) >= WINDOW)
-                        .collect(),
-                    _ => HashSet::new(),
-                }
-            })
-            .collect();
+        // Fenêtres majoritairement ajoutées (somme glissante des lignes ajoutées).
+        let is_added: Vec<usize> = f.sig.iter().map(|l| added.contains(&l.line) as usize).collect();
+        let mut prefix = vec![0usize; is_added.len() + 1];
+        for (k, a) in is_added.iter().enumerate() {
+            prefix[k + 1] = prefix[k] + a;
+        }
+        let hs = &hashes[fi];
+        // Empreinte de la fenêtre `s` si elle est à comparer.
+        let target = |s: usize| hs[s].filter(|_| (prefix[s + WINDOW] - prefix[s]) * 2 >= WINDOW);
+        // Occurrence (g, t) de la fenêtre `s` ailleurs (pas chevauchante).
+        let elsewhere = |s: usize, g: usize, t: usize| g != fi || t.abs_diff(s) >= WINDOW;
         let mut s = 0;
-        while s < occ.len() {
-            if occ[s].is_empty() {
+        while s < hs.len() {
+            let Some(h) = target(s) else {
+                s += 1;
+                continue;
+            };
+            let Some(Some(occ)) = index.get(&h) else {
+                s += 1;
+                continue;
+            };
+            // Extension du bloc tant qu'une occurrence continue en parallèle.
+            let mut cur: Vec<(usize, usize, usize)> =
+                occ.iter().filter(|&&(g, t)| elsewhere(s, g, t)).map(|&(g, t)| (g, t, t)).collect();
+            if cur.is_empty() {
                 s += 1;
                 continue;
             }
-            // Extension du bloc tant qu'une occurrence continue en parallèle.
-            let mut cur: Vec<(usize, usize, usize)> = occ[s].iter().map(|&(g, t)| (g, t, t)).collect();
             let mut e = s;
-            while e + 1 < occ.len() {
+            while let Some(h) = (e + 1 < hs.len()).then(|| target(e + 1)).flatten() {
                 let next: Vec<_> = cur
                     .iter()
-                    .filter(|&&(g, _, t)| occ[e + 1].contains(&(g, t + 1)))
+                    .filter(|&&(g, _, t)| hashes[g].get(t + 1) == Some(&Some(h)) && elsewhere(e + 1, g, t + 1))
                     .map(|&(g, t0, t)| (g, t0, t + 1))
                     .collect();
                 if next.is_empty() {
@@ -1178,5 +1206,53 @@ impl Foo {
         assert!(r.duplicates.is_empty());
         assert_eq!(r.duplicated_lines, 0);
         assert_eq!(r.touched_functions, 1);
+    }
+
+    /// Fichier généré répétitif (~512 Ko) : chaque fenêtre y apparaît des
+    /// milliers de fois ; l'analyse doit rester rapide et sans signalement.
+    #[test]
+    fn repetitive_generated_file_is_bounded() {
+        const PERIOD: &str = "    table.insert(key, 1);\n    if value > limit { flush(); }\n    let x = a.b(c)?;\n    out.push((k, \"v\"));\n    for i in 0..n { s += i; }\n    log::debug!(\"{}\", x);\n";
+        let mut text = String::from("fn generated() {\n");
+        while text.len() < 512 * 1024 {
+            text.push_str(PERIOD);
+        }
+        text.push_str("}\n");
+        let lines = text.lines().count();
+        let start = std::time::Instant::now();
+        let c = changed("src/gen.rs", &text, 1..=lines);
+        let other = Source { path: "src/gen_old.rs".into(), text: text.replacen("fn generated() {", "pub fn old(n: u32) -> u32 {", 1) };
+        let r = analyze(&[c], &[other], false);
+        let elapsed = start.elapsed();
+        assert!(r.duplicates.is_empty(), "{} blocs", r.duplicates.len());
+        assert!(elapsed < std::time::Duration::from_secs(5), "analyse trop lente : {elapsed:?}");
+    }
+
+    /// Sous le seuil d'occurrences, un bloc répété reste signalé.
+    #[test]
+    fn duplication_below_occurrence_threshold() {
+        let new = format!("fn compute() -> R {{\n{BLOCK}}}\n");
+        let others: Vec<Source> = (0..MAX_OCCURRENCES - 1)
+            .map(|k| Source { path: format!("src/old{k}.rs"), text: new.clone() })
+            .collect();
+        let r = analyze(&[changed("src/new.rs", &new, 1..=10)], &others, false);
+        assert_eq!(r.duplicates.len(), 1);
+        assert_eq!(r.duplicates[0].others.len(), 10); // affichage tronqué
+        let others: Vec<Source> = (0..MAX_OCCURRENCES)
+            .map(|k| Source { path: format!("src/old{k}.rs"), text: new.clone() })
+            .collect();
+        let r = analyze(&[changed("src/new.rs", &new, 1..=10)], &others, false);
+        assert!(r.duplicates.is_empty());
+    }
+
+    /// Beaucoup de fonctions Python : linéaire, et chacune garde sa complexité.
+    #[test]
+    fn many_python_functions() {
+        let py: String = (0..20_000).map(|k| format!("def f{k}(a):\n    if a:\n        return {k}\n    return 0\n")).collect();
+        let start = std::time::Instant::now();
+        let fs = functions(&py, Lang::Python);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(fs.len(), 20_000);
+        assert!(fs.iter().all(|f| f.complexity == 2 && f.end == f.start + 3));
     }
 }

@@ -19,9 +19,133 @@
 {% else if files.is_empty() %}
 <p class="empty">No difference between the branch and {% if base.is_empty() %}main{% else %}{{ base }}{% endif %}.</p>
 {% else %}
+<div class="tabs" role="tablist">
+  <button type="button" class="tab active" data-tab="quality">Code quality</button>
+  <button type="button" class="tab" data-tab="diff">Diff <span class="tab-count">{{ files.len() }}</span></button>
+</div>
+
+<section class="tab-panel" data-panel="quality">
+{% if let Some(q) = quality %}
+<div class="q-summary">
+  <div class="q-card">
+    <div class="q-label">Complexity</div>
+    <div class="q-value lvl-{{ q.max_level() }}" title="Highest cyclomatic complexity of a touched function">CC {{ q.max_complexity }}</div>
+    <div class="q-value lvl-{{ q.max_cognitive_level() }}" title="Highest cognitive complexity of a touched function">Cognitive {{ q.max_cognitive }}</div>
+    <div class="q-sub">{{ q.touched_functions }} touched function(s) — {{ q.complex_functions }} with CC &gt; 10, {{ q.cognitive_functions }} with cognitive &gt; 15</div>
+  </div>
+  <div class="q-card">
+    <div class="q-label">Duplication</div>
+    <div class="q-value lvl-{{ q.dup_level() }}">{{ q.dup_rate() }}</div>
+    <div class="q-sub">{{ q.duplicated_lines }} of {{ q.added_lines }} added line(s) duplicated — {{ q.duplicates.len() + q.hidden_duplicates }} block(s)</div>
+  </div>
+  <div class="q-card">
+    <div class="q-label">Security (SAST)</div>
+    <div class="q-value">
+      <span class="sev sev-high">{{ q.findings_of("high") }} high</span>
+      <span class="sev sev-medium">{{ q.findings_of("medium") }} medium</span>
+      <span class="sev sev-low">{{ q.findings_of("low") }} low</span>
+    </div>
+    <div class="q-sub">Pattern rules on the added lines (secrets, injections, unsafe APIs…)</div>
+  </div>
+</div>
+
+<h2 class="q-title">Complexity of the touched functions</h2>
+<p class="empty">Cyclomatic: number of independent paths (&gt; 10 moderate, &gt; 20 complex, &gt; 50 untestable). Cognitive (SonarSource): effort to understand, weighted by nesting (&gt; 15 should be refactored). Lexical analysis: approximate.</p>
+{% if q.functions.is_empty() %}
+<p class="empty">No function of a supported language (Rust, Go, JS/TS, C-like, Python) touched by the branch.</p>
+{% else %}
+<table class="q-table">
+  <thead><tr><th>Function</th><th>Location</th><th title="Cyclomatic complexity">Cyclomatic</th><th>Δ</th><th title="Cognitive complexity">Cognitive</th><th>Δ</th><th>Review</th></tr></thead>
+  <tbody>
+  {% for f in q.functions %}
+  <tr>
+    <td><code>{{ f.name }}</code></td>
+    <td><a class="goto-file" href="#file-{{ f.file_index }}">{{ f.path }}:{{ f.start }}-{{ f.end }}</a></td>
+    <td class="num"><span class="lvl lvl-{{ f.level() }}">{{ f.complexity }}</span></td>
+    <td class="num delta">{{ f.delta() }}</td>
+    <td class="num"><span class="lvl lvl-{{ f.cognitive_level() }}">{{ f.cognitive }}</span></td>
+    <td class="num delta">{{ f.cognitive_delta() }}</td>
+    <td class="q-review">{% let qn_task = task.id %}{% let qn_anchor = f.anchor.clone() %}{% let qn_context = f.context.clone() %}{% let qn_notes = f.notes.clone() %}{% let qn_open = false %}{% include "quality_notes.html" %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if q.hidden_functions() > 0 %}<p class="empty">{{ q.hidden_functions() }} simpler touched function(s) not shown.</p>{% endif %}
+{% endif %}
+
+<h2 class="q-title">Duplicated code</h2>
+<p class="empty">Added code identical or very close (identifiers and literals aside) to code elsewhere in the branch or the repository ({{ q.scanned_files }} file(s) scanned{% if q.corpus_truncated %}, size limit reached{% endif %}).</p>
+{% if q.duplicates.is_empty() %}
+<p class="empty">No duplicated block in the added code.</p>
+{% else %}
+<table class="q-table">
+  <thead><tr><th>Lines</th><th>Copies</th><th>Added code</th><th>Also in</th><th>Review</th></tr></thead>
+  <tbody>
+  {% for d in q.duplicates %}
+  <tr>
+    <td class="num">{{ d.lines }}</td>
+    <td class="num">{{ d.others.len() + 1 }}</td>
+    <td>
+      <a class="goto-file" href="#file-{% if let Some(i) = d.here.file_index %}{{ i }}{% endif %}">{{ d.here.path }}:{{ d.here.start }}-{{ d.here.end }}</a>
+      <details class="q-snippet"><summary>Code</summary><pre>{{ d.here.snippet }}</pre></details>
+    </td>
+    <td>
+      {% for o in d.others %}
+      <div class="dup-loc">
+        {% if let Some(i) = o.file_index %}<a class="goto-file" href="#file-{{ i }}">{{ o.path }}:{{ o.start }}-{{ o.end }}</a>{% else %}<code>{{ o.path }}:{{ o.start }}-{{ o.end }}</code>{% endif %}
+        <span class="dup-kind {% if o.identical %}same{% else %}close{% endif %}">{% if o.identical %}identical{% else %}similar{% endif %}</span>
+        {% if o.in_diff %}<span class="dup-kind new">also added</span>{% endif %}
+        <details class="q-snippet"><summary>Code</summary><pre>{{ o.snippet }}</pre></details>
+      </div>
+      {% endfor %}
+    </td>
+    <td class="q-review">{% let qn_task = task.id %}{% let qn_anchor = d.anchor.clone() %}{% let qn_context = d.context.clone() %}{% let qn_notes = d.notes.clone() %}{% let qn_open = false %}{% include "quality_notes.html" %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if q.hidden_duplicates > 0 %}<p class="empty">{{ q.hidden_duplicates }} smaller duplicated block(s) not shown.</p>{% endif %}
+{% endif %}
+
+<h2 class="q-title">Security (SAST)</h2>
+<p class="empty">Static analysis of the added lines by pattern rules — to confirm by reading the code. A line containing <code>nosec</code> or <code>sast-ignore</code> is skipped.</p>
+{% if q.findings.is_empty() %}
+<p class="empty">No security issue detected in the added lines.</p>
+{% else %}
+<table class="q-table">
+  <thead><tr><th>Severity</th><th>Issue</th><th>Location</th><th>Code</th><th>Review</th></tr></thead>
+  <tbody>
+  {% for f in q.findings %}
+  <tr>
+    <td><span class="sev sev-{{ f.severity }}">{{ f.severity }}</span></td>
+    <td title="Rule {{ f.rule }}">{{ f.title }} <a class="cwe" href="{{ f.cwe_url() }}" target="_blank" rel="noopener">{{ f.cwe }}</a></td>
+    <td><a class="goto-file" href="#file-{{ f.file_index }}">{{ f.path }}:{{ f.line }}</a></td>
+    <td><code class="sast-code">{{ f.snippet }}</code></td>
+    <td class="q-review">{% let qn_task = task.id %}{% let qn_anchor = f.anchor.clone() %}{% let qn_context = f.context.clone() %}{% let qn_notes = f.notes.clone() %}{% let qn_open = false %}{% include "quality_notes.html" %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if q.hidden_findings() > 0 %}<p class="empty">{{ q.hidden_findings() }} more finding(s) not shown.</p>{% endif %}
+{% endif %}
+
+{% if !q.other_notes.is_empty() %}
+<h2 class="q-title">Earlier code-quality comments</h2>
+<p class="empty">Comments on items no longer listed (code changed since).</p>
+{% for n in q.other_notes %}
+<div class="log-entry log-comment">
+  <div class="log-meta"><strong>{{ n.author }}</strong>{% if let Some(a) = n.agent %} <span class="agent">🤖 {{ a }}</span>{% endif %} · {{ n.created_at }} UTC</div>
+  <div class="log-body">{{ n.body }}</div>
+</div>
+{% endfor %}
+{% endif %}
+{% endif %}
+</section>
+
+<section class="tab-panel" data-panel="diff" hidden>
 <p class="empty">{{ files.len() }} file(s) changed.</p>
 {% for f in files %}
-<details class="diff-file"{% if loop.index == 1 %} open{% endif %}>
+<details class="diff-file" id="file-{{ loop.index0 }}"{% if loop.index == 1 %} open{% endif %}>
   <summary>
     {{ f.path }}
     <span class="diff-stats">
@@ -35,5 +159,6 @@
   {% endif %}
 </details>
 {% endfor %}
+</section>
 {% endif %}
 {% endblock %}

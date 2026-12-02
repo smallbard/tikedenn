@@ -11,7 +11,9 @@ mod mcp;
 mod notify;
 mod order;
 mod projects;
+mod quality;
 mod review;
+mod sast;
 mod tokens;
 mod util;
 mod web;
@@ -153,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/agents/suspend", post(board::suspend_agents))
         .route("/agents/resume", post(board::resume_agents))
         .route("/tasks/{id}/comments", post(review::add_comment))
+        .route("/tasks/{id}/quality-notes", post(review::add_quality_note))
         .route("/tasks/{id}/approve", post(review::approve))
         .route("/tasks/{id}/request-changes", post(review::request_changes))
         .route("/tasks/{id}/release", post(review::release))

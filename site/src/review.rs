@@ -5,15 +5,19 @@
 
 use crate::auth::CurrentUser;
 use crate::board::{redirect_edit, wf_redirect};
-use crate::web::AppResult;
+use crate::web::{render, AppResult};
 use crate::workflow::{self, Actor};
 use crate::AppState;
+use askama::Template;
 use axum::{
     extract::{Extension, Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Redirect},
     Form,
 };
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Deserialize)]
 pub struct CommentForm {
@@ -114,4 +118,105 @@ pub async fn release(
         return wf_redirect(id, f.filter, e);
     }
     Ok(redirect_edit(id, f.filter, None))
+}
+
+/// Commentaire de revue rattaché à un élément de l'onglet « Code quality ».
+#[derive(Clone, Debug)]
+pub struct Note {
+    pub id: i64,
+    pub author: String,
+    pub agent: Option<String>,
+    /// Commentaire seul (sans la ligne de contexte enregistrée au journal).
+    pub body: String,
+    pub created_at: String,
+}
+
+/// Commentaires de qualité d'une tâche, par élément (`anchor`).
+pub fn quality_notes(conn: &rusqlite::Connection, task_id: i64) -> rusqlite::Result<HashMap<String, Vec<Note>>> {
+    let mut out: HashMap<String, Vec<Note>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, author, agent, body, created_at, anchor FROM task_log
+         WHERE task_id = ?1 AND anchor <> '' ORDER BY id",
+    )?;
+    let rows = stmt.query_map([task_id], |r| {
+        let agent: String = r.get(2)?;
+        let body: String = r.get(3)?;
+        // Le journal contient « contexte\n\ncommentaire » (lisible par les agents).
+        let body = body.split_once("\n\n").map_or(body.clone(), |(_, b)| b.to_string());
+        Ok((
+            r.get::<_, String>(5)?,
+            Note { id: r.get(0)?, author: r.get(1)?, agent: (!agent.is_empty()).then_some(agent), body, created_at: r.get(4)? },
+        ))
+    })?;
+    for row in rows {
+        let (anchor, note) = row?;
+        out.entry(anchor).or_default().push(note);
+    }
+    Ok(out)
+}
+
+/// Fragment des commentaires d'un élément de l'onglet « Code quality »
+/// (inclus dans la page de diff, renvoyé seul après un ajout via htmx).
+#[derive(Template)]
+#[template(path = "quality_notes.html")]
+pub struct QualityNotesTemplate {
+    pub qn_task: i64,
+    pub qn_anchor: String,
+    pub qn_context: String,
+    pub qn_notes: Vec<Note>,
+    pub qn_open: bool,
+}
+
+#[derive(Deserialize)]
+pub struct QualityNoteForm {
+    #[serde(default)]
+    anchor: String,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    body: String,
+}
+
+/// Ajoute un commentaire de revue sur un élément de qualité (fonction
+/// complexe, bloc dupliqué) : entrée `comment` du journal précédée de la
+/// localisation, pour que l'agent sache de quoi il s'agit.
+pub async fn add_quality_note(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(f): Form<QualityNoteForm>,
+) -> AppResult {
+    let anchor = f.anchor.trim();
+    let context = f.context.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = f.body.trim();
+    let htmx = headers.contains_key("hx-request");
+    let invalid = body.is_empty()
+        || too_long(body)
+        || anchor.is_empty()
+        || anchor.len() > 1000
+        || context.is_empty()
+        || context.len() > 2000;
+    if invalid {
+        if htmx {
+            return Ok((StatusCode::UNPROCESSABLE_ENTITY, "A comment must be 1 to 20000 characters.").into_response());
+        }
+        return Ok(Redirect::to(&format!("/tasks/{id}/diff")).into_response());
+    }
+    let conn = state.conn()?;
+    if !crate::files::task_exists(&conn, id)? {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    workflow::log_anchored(&conn, id, &Actor::Human(user), "comment", &format!("{context}\n\n{body}"), anchor)?;
+    if !htmx {
+        return Ok(Redirect::to(&format!("/tasks/{id}/diff")).into_response());
+    }
+    let notes = quality_notes(&conn, id)?.remove(anchor).unwrap_or_default();
+    Ok(render(&QualityNotesTemplate {
+        qn_task: id,
+        qn_anchor: anchor.to_string(),
+        qn_context: context,
+        qn_notes: notes,
+        qn_open: true,
+    }))
 }

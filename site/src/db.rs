@@ -118,6 +118,16 @@ pub fn init_app_schema(conn: &Connection) -> anyhow::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 6 {
+        // Commentaires de revue rattachés à un élément de l'onglet « Code
+        // quality » (fonction complexe, bloc dupliqué) ; '' = commentaire libre.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE task_log ADD COLUMN anchor TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -380,7 +390,7 @@ mod tests {
         init_app_schema(&conn).unwrap();
         let ddl = table_sql(&conn, "projects").unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 5);
+        assert_eq!(version(&conn), 6);
         assert_eq!(table_sql(&conn, "projects").unwrap(), ddl);
         assert!(!has_column(&conn, "projects", "git_token").unwrap());
     }
@@ -407,7 +417,7 @@ mod tests {
         )
         .unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 5);
+        assert_eq!(version(&conn), 6);
         assert!(has_column(&conn, "users", "is_admin").unwrap());
         assert!(has_column(&conn, "tasks", "branch").unwrap());
         assert!(table_sql(&conn, "tasks").unwrap().contains("'review'"));

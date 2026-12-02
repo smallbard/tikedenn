@@ -25,6 +25,7 @@ tikedenn-common = { path = "../common" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
 syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
+fancy-regex = "0.16"
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
 
 # Binaire musl (VPS) : OpenSSL compilé en statique pour rester 100% autonome.

@@ -1,9 +1,13 @@
 //! Diff de la branche d'une tâche vs la branche de base du projet : clone en
 //! cache du dépôt git du projet (git2), diff d'arbres depuis le point de
-//! divergence, rendu par fichier. C'est la page de revue humaine.
+//! divergence, rendu par fichier. C'est la page de revue humaine, en deux
+//! onglets : « Code quality » (complexité, duplication : `quality.rs`) puis
+//! le diff lui-même.
 
 use crate::auth::CurrentUser;
 use crate::highlight;
+use crate::quality::{self, QualityReport};
+use crate::sast;
 use crate::board::{fetch_one_task, is_safe_branch, TaskRow};
 use crate::projects::{is_http_url, is_safe_repo_url};
 use crate::web::{render, AppResult};
@@ -14,8 +18,8 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use git2::{Cred, DiffFlags, FetchOptions, FetchPrune, Patch, RemoteCallbacks, Repository};
-use std::collections::HashMap;
+use git2::{Cred, DiffFlags, FetchOptions, FetchPrune, Oid, Patch, RemoteCallbacks, Repository, TreeWalkMode, TreeWalkResult};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +48,8 @@ pub struct TaskDiffTemplate {
     /// Branche de base réellement utilisée (main, master…).
     pub base: String,
     pub files: Vec<DiffFile>,
+    /// Onglet « Code quality » (absent en cas d'erreur).
+    pub quality: Option<QualityReport>,
     pub error: Option<String>,
     /// Filtre projet du tableau à préserver (formulaires de revue).
     pub filter: i64,
@@ -69,10 +75,12 @@ struct Colored {
     new: Vec<String>,
 }
 
-/// Lignes d'un patch texte, avec le nombre de lignes ajoutées / supprimées.
-fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, usize, usize), String> {
+/// Lignes d'un patch texte, lignes ajoutées (numéro dans la nouvelle
+/// version, texte) et nombre de lignes supprimées.
+fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, Vec<(usize, String)>, usize), String> {
     let mut lines = vec![];
-    let (mut added, mut deleted) = (0, 0);
+    let mut added = vec![];
+    let mut deleted = 0;
     for h in 0..patch.num_hunks() {
         let (_hunk, num_lines) = patch
             .hunk(h)
@@ -83,7 +91,10 @@ fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, usize
                 .map_err(|e| format!("Could not read a diff line: {e}"))?;
             let kind = match line.origin() {
                 '+' => {
-                    added += 1;
+                    if let Some(n) = line.new_lineno() {
+                        let text = String::from_utf8_lossy(line.content()).trim_end_matches(['\n', '\r']).to_string();
+                        added.push((n as usize, text));
+                    }
                     "add"
                 }
                 '-' => {
@@ -133,6 +144,73 @@ fn colorize(repo: &Repository, patch: &Patch, path: &str, delta: &git2::DiffDelt
         highlight::highlight_lines(path, text, upto as usize).unwrap_or_default()
     };
     Colored { old: side(delta.old_file(), last_old), new: side(delta.new_file(), last_new) }
+}
+
+/// Taille maximale d'un fichier analysé (qualité).
+const QUALITY_MAX_FILE: usize = 512 * 1024;
+/// Volume du reste du dépôt lu pour chercher les doublons.
+const QUALITY_CORPUS_BYTES: usize = 8 * 1024 * 1024;
+/// Répertoires ignorés pour la duplication (dépendances, générés).
+const QUALITY_SKIPPED_DIRS: &[&str] =
+    &["node_modules", "vendor", "target", "dist", "build", "third_party", ".git", "__pycache__", ".venv"];
+
+/// Texte d'un blob s'il est lisible et de taille raisonnable.
+fn blob_text(repo: &Repository, id: Oid) -> Option<String> {
+    if id.is_zero() {
+        return None;
+    }
+    let blob = repo.find_blob(id).ok()?;
+    if blob.is_binary() || blob.content().len() > QUALITY_MAX_FILE {
+        return None;
+    }
+    String::from_utf8(blob.content().to_vec()).ok()
+}
+
+/// Fichiers du dépôt (version de la branche) dans les langages des fichiers
+/// modifiés, hors fichiers modifiés : corpus où chercher les doublons.
+/// Renvoie aussi si le budget a tronqué le corpus.
+fn quality_corpus(repo: &Repository, tree: &git2::Tree, changed: &[quality::Changed]) -> (Vec<quality::Source>, bool) {
+    let langs: HashSet<quality::Lang> = changed.iter().filter_map(|c| quality::lang_of(&c.path)).collect();
+    let skip: HashSet<&str> = changed.iter().map(|c| c.path.as_str()).collect();
+    if langs.is_empty() {
+        return (vec![], false);
+    }
+    let mut entries: Vec<(String, Oid)> = vec![];
+    let _ = tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+        let name = entry.name().unwrap_or("");
+        if entry.kind() == Some(git2::ObjectType::Tree) {
+            return if QUALITY_SKIPPED_DIRS.contains(&name) { TreeWalkResult::Skip } else { TreeWalkResult::Ok };
+        }
+        let path = format!("{dir}{name}");
+        if entry.kind() == Some(git2::ObjectType::Blob)
+            && quality::lang_of(&path).is_some_and(|l| langs.contains(&l))
+            && !skip.contains(path.as_str())
+        {
+            entries.push((path, entry.id()));
+        }
+        TreeWalkResult::Ok
+    });
+    // Priorité aux fichiers voisins des fichiers modifiés.
+    let dirs: HashSet<&str> = changed.iter().map(|c| c.path.rsplit_once('/').map_or("", |d| d.0)).collect();
+    entries.sort_by_key(|(p, _)| (!dirs.contains(p.rsplit_once('/').map_or("", |d| d.0)), p.clone()));
+    let (mut out, mut budget, mut truncated) = (vec![], QUALITY_CORPUS_BYTES, false);
+    for (path, id) in entries {
+        let Some(text) = blob_text(repo, id) else { continue };
+        if text.len() > budget {
+            truncated = true;
+            break;
+        }
+        budget -= text.len();
+        out.push(quality::Source { path, text });
+    }
+    (out, truncated)
+}
+
+/// Diff calculé : base utilisée, fichiers, rapport de qualité.
+struct BranchDiff {
+    base: String,
+    files: Vec<DiffFile>,
+    quality: QualityReport,
 }
 
 /// Répertoire des clones en cache (un dépôt nu par projet), réutilisés d'un
@@ -186,7 +264,7 @@ fn compute_branch_diff(
     branch: &str,
     base_pref: &str,
     token: &str,
-) -> Result<(String, Vec<DiffFile>), String> {
+) -> Result<BranchDiff, String> {
     let lock = project_lock(project_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
@@ -243,6 +321,8 @@ fn compute_branch_diff(
     let mut files = vec![];
     // Volume total colorié, pour garder un affichage rapide sur un gros diff.
     let mut budget = HIGHLIGHT_BUDGET;
+    let mut changed: Vec<quality::Changed> = vec![];
+    let mut sast_input: Vec<sast::AddedLines> = vec![];
     for (idx, delta) in diff.deltas().enumerate() {
         let path = delta
             .new_file()
@@ -266,15 +346,32 @@ fn compute_branch_diff(
         };
         let colored = colorize(&repo, &patch, &path, &delta, &mut budget);
         let (lines, added, deleted) = patch_lines(&patch, &colored)?;
+        if quality::lang_of(&path).is_some() && !added.is_empty() {
+            changed.push(quality::Changed {
+                path: path.clone(),
+                file_index: files.len(),
+                old_text: blob_text(&repo, delta.old_file().id()),
+                new_text: blob_text(&repo, delta.new_file().id()),
+                added: added.iter().map(|(n, _)| *n).collect(),
+            });
+        }
+        let added_count = added.len();
+        if !added.is_empty() {
+            let ignored = blob_text(&repo, delta.new_file().id()).is_some_and(|t| sast::file_ignored(&t));
+            sast_input.push(sast::AddedLines { path: path.clone(), file_index: files.len(), lines: added, ignored });
+        }
         files.push(DiffFile {
             path,
-            added,
+            added: added_count,
             deleted,
             binary: false,
             lines,
         });
     }
-    Ok((base, files))
+    let (others, truncated) = quality_corpus(&repo, &head_tree, &changed);
+    let mut quality = quality::analyze(&changed, &others, truncated);
+    (quality.findings, quality.findings_total) = sast::scan(&sast_input);
+    Ok(BranchDiff { base, files, quality })
 }
 
 /// Page du diff entre la branche de la tâche et la branche de base, avec le
@@ -287,10 +384,10 @@ pub async fn task_diff_page(
 ) -> AppResult {
     // Connexion rendue au pool avant le clone (qui peut durer).
     let task = fetch_one_task(&*state.conn()?, user.id, id)?;
-    let page = |task: TaskRow, status, result: Result<(String, Vec<DiffFile>), String>| -> Response {
-        let (base, files, error) = match result {
-            Ok((base, files)) => (base, files, None),
-            Err(e) => (String::new(), vec![], Some(e)),
+    let page = |task: TaskRow, status, result: Result<BranchDiff, String>| -> Response {
+        let (base, files, quality, error) = match result {
+            Ok(d) => (d.base, d.files, Some(d.quality), None),
+            Err(e) => (String::new(), vec![], None, Some(e)),
         };
         let filter = task.project_id_or_zero();
         let mut resp = render(&TaskDiffTemplate {
@@ -299,6 +396,7 @@ pub async fn task_diff_page(
             task,
             base,
             files,
+            quality,
             error,
         });
         *resp.status_mut() = status;
@@ -332,6 +430,14 @@ pub async fn task_diff_page(
     })
     .await
     .unwrap_or_else(|e| Err(format!("Diff task failed: {e}")));
+    // Commentaires de revue déjà posés sur les éléments de qualité.
+    let result = match result {
+        Ok(mut d) => {
+            d.quality.attach_notes(crate::review::quality_notes(&*state.conn()?, task.id)?);
+            Ok(d)
+        }
+        Err(e) => Err(e),
+    };
     let status = if result.is_ok() { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR };
     Ok(page(task, status, result))
 }

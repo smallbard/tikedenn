@@ -149,3 +149,43 @@
     if (board) clear(board);
   });
 })();
+
+// Page de diff : onglets « Code quality » / « Diff » (onglet mémorisé dans
+// l'ancre de l'URL) et liens d'un élément de qualité vers son fichier.
+(function () {
+  'use strict';
+
+  function showTab(name) {
+    var found = false;
+    document.querySelectorAll('.tab-panel').forEach(function (p) {
+      p.hidden = p.dataset.panel !== name;
+      found = found || !p.hidden;
+    });
+    if (!found) return;
+    document.querySelectorAll('.tabs .tab').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.tab === name);
+    });
+  }
+
+  document.addEventListener('click', function (e) {
+    var tab = e.target.closest && e.target.closest('.tabs .tab');
+    if (tab) {
+      showTab(tab.dataset.tab);
+      history.replaceState(null, '', tab.dataset.tab === 'quality' ? location.pathname + location.search : '#diff');
+      return;
+    }
+    var link = e.target.closest && e.target.closest('a.goto-file');
+    if (!link) return;
+    var target = document.getElementById(link.getAttribute('href').slice(1));
+    if (!target) return;
+    e.preventDefault();
+    showTab('diff');
+    history.replaceState(null, '', '#diff');
+    target.open = true;
+    target.scrollIntoView({ block: 'start' });
+  });
+
+  document.addEventListener('DOMContentLoaded', function () {
+    if (location.hash === '#diff') showTab('diff');
+  });
+})();

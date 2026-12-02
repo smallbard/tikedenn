@@ -1861,6 +1861,7 @@ dependencies = [
  "askama",
  "axum",
  "axum-extra",
+ "fancy-regex",
  "git2",
  "openssl-sys",
  "pulldown-cmark",

@@ -185,9 +185,23 @@ pub fn resume_agents(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Ajoute une entrée au journal de la tâche.
 pub fn log(conn: &Connection, task_id: i64, actor: &Actor, kind: &str, body: &str) -> rusqlite::Result<()> {
+    log_anchored(conn, task_id, actor, kind, body, "")
+}
+
+/// Entrée du journal rattachée à un élément de l'onglet « Code quality »
+/// (`anchor`, voir `quality.rs`).
+pub fn log_anchored(
+    conn: &Connection,
+    task_id: i64,
+    actor: &Actor,
+    kind: &str,
+    body: &str,
+    anchor: &str,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO task_log (task_id, user_id, author, agent, kind, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![task_id, actor.user().id, actor.user().username, actor.agent_name(), kind, body],
+        "INSERT INTO task_log (task_id, user_id, author, agent, kind, body, anchor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![task_id, actor.user().id, actor.user().username, actor.agent_name(), kind, body, anchor],
     )?;
     Ok(())
 }

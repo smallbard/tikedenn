@@ -199,48 +199,26 @@ fn patch_task_tx(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> Ap
     let description = p.description.as_deref().map_or(task.description.clone(), |d| d.trim().to_string());
     let acceptance = p.acceptance.as_deref().map_or(task.acceptance.clone(), |a| a.trim().to_string());
 
-    let mut changed = vec![];
-    for (name, differs) in [
-        ("title", title != task.summary.title),
-        ("description", description != task.description),
-        ("acceptance criteria", acceptance != task.acceptance),
-        ("project", project != task.summary.project_id),
-        ("priority", priority != task.summary.priority),
-        ("dependencies", deps != board::normalize_deps(&task.depends_on)),
-    ] {
-        if differs {
-            changed.push(name);
-        }
-    }
-    let branch_changed = branch != task.summary.branch;
-    if changed.is_empty() && !branch_changed {
-        return Ok(task);
-    }
+    let old = ValidTask {
+        title: task.summary.title.clone(),
+        description: task.description.clone(),
+        acceptance: task.acceptance.clone(),
+        project_id: task.summary.project_id,
+        priority: task.summary.priority,
+        branch: task.summary.branch.clone(),
+        depends_on: board::normalize_deps(&task.depends_on),
+    };
+    let new = ValidTask { title, description, acceptance, project_id: project, priority, branch, depends_on: deps };
     // Spécification (contenu du prompt des agents) modifiée par un agent :
     // nouvelle validation humaine si la tâche attendait en todo.
-    let spec_changed = changed.iter().any(|c| matches!(*c, "title" | "description" | "acceptance criteria"));
+    let spec_changed = new.title != old.title || new.description != old.description || new.acceptance != old.acceptance;
     let revalidate = spec_changed && workflow::agent_spec_edit_needs_validation(conn, actor, id)?;
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
-                priority = ?5, branch = ?6, updated_at = datetime('now'),
-                approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
-         WHERE id = ?7",
-        rusqlite::params![title, description, acceptance, project, priority, branch, id],
-    )?;
-    if changed.contains(&"dependencies") {
-        board::save_deps(&tx, id, &deps)?;
-    }
-    if branch_changed {
-        workflow::log(&tx, id, actor, "comment", &format!("Branch set to `{branch}`"))?;
-    }
-    if !changed.is_empty() {
-        workflow::log(&tx, id, actor, "comment", &format!("Updated {}", changed.join(", ")))?;
+    if !board::apply_task_changes(conn, actor, id, &old, &new)? {
+        return Ok(task);
     }
     if revalidate {
-        workflow::back_to_draft(&tx, actor, id)?;
+        workflow::back_to_draft(conn, actor, id)?;
     }
-    tx.commit()?;
     op_get_task(conn, actor, id)
 }
 

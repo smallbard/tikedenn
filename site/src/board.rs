@@ -669,6 +669,17 @@ pub struct TaskForm {
     /// Filtre projet actif du tableau, à préserver au retour (0 = tous).
     #[serde(default)]
     filter: i64,
+    /// Valeurs des champs à l'ouverture de la page d'édition (champs cachés) :
+    /// un champ que l'humain n'a pas touché garde sa valeur actuelle en base,
+    /// même si un agent l'a changée entre-temps (voir `merge_field`). Absents
+    /// (création, ancien formulaire) : les champs soumis remplacent tout.
+    orig_title: Option<String>,
+    orig_description: Option<String>,
+    orig_acceptance: Option<String>,
+    orig_project: Option<i64>,
+    orig_priority: Option<i64>,
+    orig_branch: Option<String>,
+    orig_depends_on: Option<String>,
 }
 
 fn default_priority() -> i64 {
@@ -805,25 +816,7 @@ pub async fn update_task(
     Form(f): Form<TaskForm>,
 ) -> AppResult {
     let conn = state.conn()?;
-    // Validation (dépendances : cycles) et écritures dans la même transaction.
-    let saved = crate::db::atomic(&conn, |conn| -> Result<Result<(), String>, AppError> {
-        let t = match validate_form(conn, id, &f)? {
-            Ok(t) => t,
-            Err(msg) => return Ok(Err(msg)),
-        };
-        let changed = conn.execute(
-            "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
-                    priority = ?5, branch = ?6, updated_at = datetime('now'),
-                    approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
-             WHERE id = ?7",
-            rusqlite::params![t.title, t.description, t.acceptance, t.project_id, t.priority, t.branch, id],
-        )?;
-        if changed == 0 {
-            return Err(AppError::not_found("Task not found."));
-        }
-        save_deps(conn, id, &t.depends_on)?;
-        Ok(Ok(()))
-    })?;
+    let saved = save_task_edit(&conn, &Actor::Human(user.clone()), id, &f)?;
     if let Err(msg) = saved {
         return Ok(redirect_edit(id, f.filter, Some(&msg)));
     }
@@ -834,6 +827,168 @@ pub async fn update_task(
         }
     }
     Ok(redirect_edit(id, f.filter, None))
+}
+
+/// Valeurs actuelles en base des champs éditables d'une tâche.
+fn current_fields(conn: &Connection, id: i64) -> rusqlite::Result<Option<ValidTask>> {
+    let Some(mut t) = conn
+        .query_row(
+            "SELECT title, description, acceptance, project_id, priority, branch FROM tasks WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(ValidTask {
+                    title: r.get(0)?,
+                    description: r.get(1)?,
+                    acceptance: r.get(2)?,
+                    project_id: r.get(3)?,
+                    priority: r.get(4)?,
+                    branch: r.get(5)?,
+                    depends_on: vec![],
+                })
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare("SELECT depends_on FROM task_deps WHERE task_id = ?1")?;
+    let deps = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    t.depends_on = normalize_deps(&deps);
+    Ok(Some(t))
+}
+
+/// Texte comparable : le navigateur renvoie les fins de ligne en CRLF.
+fn norm_text(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
+/// Fusion à trois voies d'un champ du formulaire d'édition : `orig` est la
+/// valeur affichée à l'ouverture de la page, `current` celle en base.
+/// Champ non touché → valeur en base ; touché → valeur soumise, sauf si la
+/// base a aussi changé vers une autre valeur (`Err` : conflit).
+fn merge_field<T: Clone, K: PartialEq>(submitted: T, orig: Option<T>, current: &T, key: impl Fn(&T) -> K) -> Result<T, ()> {
+    let Some(orig) = orig else { return Ok(submitted) };
+    let (s, o, c) = (key(&submitted), key(&orig), key(current));
+    if s == o {
+        Ok(current.clone())
+    } else if c == o || c == s {
+        Ok(submitted)
+    } else {
+        Err(())
+    }
+}
+
+/// Enregistre le formulaire d'édition : seuls les champs modifiés par
+/// l'humain sont écrits (un agent a pu poser la branche entre-temps), un
+/// champ modifié des deux côtés est refusé comme conflit. Validation,
+/// écritures et journal (« Updated … », comme l'API) en une transaction.
+/// `Ok(Err(msg))` : message à afficher sur la page d'édition.
+pub fn save_task_edit(conn: &Connection, actor: &Actor, id: i64, f: &TaskForm) -> Result<Result<(), String>, AppError> {
+    crate::db::atomic(conn, |conn| {
+        if !f.status.is_empty() && !is_valid_status(&f.status) {
+            return Ok(Err("Unknown task state.".into()));
+        }
+        let Some(cur) = current_fields(conn, id)? else {
+            return Err(AppError::not_found("Task not found."));
+        };
+        let mut conflicts = vec![];
+        let mut merge_text = |name: &'static str, submitted: &str, orig: &Option<String>, current: &String| {
+            merge_field(submitted.to_string(), orig.clone(), current, |s| norm_text(s)).unwrap_or_else(|()| {
+                conflicts.push(name);
+                current.clone()
+            })
+        };
+        let title = merge_text("title", &f.title, &f.orig_title, &cur.title);
+        let description = merge_text("description", &f.description, &f.orig_description, &cur.description);
+        let acceptance = merge_text("acceptance criteria", &f.acceptance, &f.orig_acceptance, &cur.acceptance);
+        let branch = merge_text("branch", &f.branch, &f.orig_branch, &cur.branch);
+        let cur_project = cur.project_id.unwrap_or(0);
+        let project = merge_field(f.project, f.orig_project, &cur_project, |p| *p).unwrap_or_else(|()| {
+            conflicts.push("project");
+            cur_project
+        });
+        let priority = merge_field(f.priority, f.orig_priority, &cur.priority, |p| *p).unwrap_or_else(|()| {
+            conflicts.push("priority");
+            cur.priority
+        });
+        let deps = merge_field(parse_deps(&f.depends_on), f.orig_depends_on.as_deref().map(parse_deps), &cur.depends_on, |d| {
+            d.clone()
+        })
+        .unwrap_or_else(|()| {
+            conflicts.push("dependencies");
+            cur.depends_on.clone()
+        });
+        if !conflicts.is_empty() {
+            return Ok(Err(format!(
+                "Not saved: the {} of this task changed since you opened this page. Check the current values below and apply your changes again.",
+                conflicts.join(", ")
+            )));
+        }
+        let (title, project_id, branch) =
+            match validate_task(conn, id, &title, Some(project), priority, &branch, &deps)? {
+                Ok(v) => v,
+                Err(msg) => return Ok(Err(msg)),
+            };
+        let new = ValidTask {
+            title,
+            description: description.trim().to_string(),
+            acceptance: acceptance.trim().to_string(),
+            project_id,
+            priority,
+            branch,
+            depends_on: deps,
+        };
+        apply_task_changes(conn, actor, id, &cur, &new)?;
+        Ok(Ok(()))
+    })
+}
+
+/// Écrit les champs `new` d'une tâche dont les valeurs actuelles sont `old`
+/// et journalise ce qui a changé (« Branch set to … », « Updated … »).
+/// Changer la branche invalide le commit approuvé. Rien n'est écrit si rien
+/// ne change. Renvoie `true` si la tâche a été modifiée.
+pub fn apply_task_changes(
+    conn: &Connection,
+    actor: &Actor,
+    id: i64,
+    old: &ValidTask,
+    new: &ValidTask,
+) -> rusqlite::Result<bool> {
+    let mut changed = vec![];
+    for (name, differs) in [
+        ("title", new.title != old.title),
+        ("description", norm_text(&new.description) != norm_text(&old.description)),
+        ("acceptance criteria", norm_text(&new.acceptance) != norm_text(&old.acceptance)),
+        ("project", new.project_id != old.project_id),
+        ("priority", new.priority != old.priority),
+        ("dependencies", normalize_deps(&new.depends_on) != normalize_deps(&old.depends_on)),
+    ] {
+        if differs {
+            changed.push(name);
+        }
+    }
+    let branch_changed = new.branch != old.branch;
+    if changed.is_empty() && !branch_changed {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
+                priority = ?5, branch = ?6, updated_at = datetime('now'),
+                approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
+         WHERE id = ?7",
+        rusqlite::params![new.title, new.description, new.acceptance, new.project_id, new.priority, new.branch, id],
+    )?;
+    if changed.contains(&"dependencies") {
+        save_deps(conn, id, &new.depends_on)?;
+    }
+    if branch_changed {
+        let body = if new.branch.is_empty() { "Branch cleared".to_string() } else { format!("Branch set to `{}`", new.branch) };
+        workflow::log(conn, id, actor, "comment", &body)?;
+    }
+    if !changed.is_empty() {
+        workflow::log(conn, id, actor, "comment", &format!("Updated {}", changed.join(", ")))?;
+    }
+    Ok(true)
 }
 
 /// Changement d'état demandé par un humain : passer en « To deploy »
@@ -943,5 +1098,127 @@ mod tests {
         assert!(check_deps(&conn, 1, &[3]).unwrap().is_err()); // 1 → 3 → 2 → 1
         assert!(check_deps(&conn, 1, &[1]).unwrap().is_err());
         assert!(check_deps(&conn, 0, &[9]).unwrap().is_err());
+    }
+
+    fn edit_setup() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::init_app_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (username, email, pass_hash) VALUES ('olivier', 'o@x', 'h');
+             INSERT INTO tasks (user_id, title, description, status) VALUES (1, 'a', 'old spec', 'progress'), (1, 'b', '', 'todo');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn human() -> Actor {
+        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0 })
+    }
+
+    /// Le formulaire tel que la page d'édition l'affiche pour la tâche 1
+    /// (branche vide à l'ouverture).
+    fn opened_form() -> TaskForm {
+        TaskForm {
+            title: "a".into(),
+            description: "old spec".into(),
+            acceptance: String::new(),
+            project: 0,
+            priority: default_priority(),
+            branch: String::new(),
+            depends_on: String::new(),
+            status: String::new(),
+            filter: 0,
+            orig_title: Some("a".into()),
+            orig_description: Some("old spec".into()),
+            orig_acceptance: Some(String::new()),
+            orig_project: Some(0),
+            orig_priority: Some(default_priority()),
+            orig_branch: Some(String::new()),
+            orig_depends_on: Some(String::new()),
+        }
+    }
+
+    fn save(conn: &Connection, f: &TaskForm) -> Result<(), String> {
+        save_task_edit(conn, &human(), 1, f).ok().expect("database error")
+    }
+
+    fn task_log(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT body FROM task_log WHERE task_id = 1 ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn edit_keeps_fields_changed_meanwhile_and_logs_changes() {
+        let conn = edit_setup();
+        conn.execute("UPDATE tasks SET priority = 1 WHERE id = 1", []).unwrap();
+        let mut f = opened_form();
+        f.orig_priority = Some(1);
+        f.priority = 1;
+        // Entre-temps, l'agent pose la branche.
+        conn.execute("UPDATE tasks SET branch = 'task/1-a' WHERE id = 1", []).unwrap();
+        // L'humain retouche la description (fins de ligne du navigateur).
+        f.description = "new\r\nspec".into();
+        assert_eq!(save(&conn, &f), Ok(()));
+        let cur = current_fields(&conn, 1).unwrap().unwrap();
+        assert_eq!(cur.branch, "task/1-a");
+        assert_eq!(norm_text(&cur.description), "new\nspec");
+        assert_eq!(task_log(&conn), vec!["Updated description"]);
+        // Renvoyer le même formulaire ne change rien et ne journalise rien.
+        let mut again = opened_form();
+        again.orig_priority = Some(1);
+        again.priority = 1;
+        again.orig_branch = Some("task/1-a".into());
+        again.branch = "task/1-a".into();
+        again.orig_description = Some("new\nspec".into());
+        again.description = "new\r\nspec".into();
+        assert_eq!(save(&conn, &again), Ok(()));
+        assert_eq!(task_log(&conn).len(), 1);
+        // Changements de l'humain sur branche, priorité, dépendances : journalisés.
+        again.branch = "task/1-b".into();
+        again.priority = 3;
+        again.depends_on = "2".into();
+        assert_eq!(save(&conn, &again), Ok(()));
+        let cur = current_fields(&conn, 1).unwrap().unwrap();
+        assert_eq!((cur.branch.as_str(), cur.priority, cur.depends_on), ("task/1-b", 3, vec![2]));
+        assert_eq!(task_log(&conn)[1..], ["Branch set to `task/1-b`", "Updated priority, dependencies"]);
+    }
+
+    #[test]
+    fn edit_of_a_field_changed_meanwhile_is_a_conflict() {
+        let conn = edit_setup();
+        conn.execute("UPDATE tasks SET branch = 'task/1-a', description = 'agent spec' WHERE id = 1", []).unwrap();
+        let mut f = opened_form();
+        f.branch = "task/1-human".into();
+        f.title = "renamed".into();
+        let msg = save(&conn, &f).unwrap_err();
+        assert!(msg.contains("branch"), "{msg}");
+        let cur = current_fields(&conn, 1).unwrap().unwrap();
+        assert_eq!((cur.title.as_str(), cur.branch.as_str()), ("a", "task/1-a"));
+        assert!(task_log(&conn).is_empty());
+        // Même valeur des deux côtés : pas de conflit.
+        f.branch = "task/1-a".into();
+        assert_eq!(save(&conn, &f), Ok(()));
+        assert_eq!(current_fields(&conn, 1).unwrap().unwrap().description, "agent spec");
+        assert_eq!(task_log(&conn), vec!["Updated title"]);
+    }
+
+    #[test]
+    fn edit_without_original_values_overwrites() {
+        let conn = edit_setup();
+        conn.execute("UPDATE tasks SET branch = 'task/1-a' WHERE id = 1", []).unwrap();
+        let f = TaskForm {
+            orig_title: None,
+            orig_description: None,
+            orig_acceptance: None,
+            orig_project: None,
+            orig_priority: None,
+            orig_branch: None,
+            orig_depends_on: None,
+            ..opened_form()
+        };
+        assert_eq!(save(&conn, &f), Ok(()));
+        assert_eq!(current_fields(&conn, 1).unwrap().unwrap().branch, "");
+        assert_eq!(task_log(&conn), vec!["Branch cleared"]);
     }
 }

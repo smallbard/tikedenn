@@ -102,6 +102,9 @@ async fn require_auth(
 async fn main() -> anyhow::Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let app_db = env_or("APP_DB", root.join("app.sqlite"));
+    let git_cache = git_diff::init_cache_root(&app_db)
+        .map_err(|e| anyhow::anyhow!("git cache directory (GIT_CACHE_DIR): {e}"))?;
+    eprintln!("[tikedenn] git cache: {}", git_cache.display());
     let static_dir = env_or("STATIC_DIR", root.join("static"));
     let key = load_key(&env_or("SECRET_KEY_FILE", root.join("secret.key")))?;
 

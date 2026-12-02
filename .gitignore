@@ -9,3 +9,4 @@ site/secret.key
 /tikedenn.db
 CLAUDE.md
 site/deploy/
+site/git-cache/

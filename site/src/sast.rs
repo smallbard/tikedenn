@@ -159,6 +159,8 @@ fn compiled() -> &'static [Compiled] {
 /// Un problème de sécurité détecté.
 pub struct Finding {
     pub anchor: String,
+    /// Ancre de l'ancien format, voir `QualityReport::attach_notes`.
+    pub legacy_anchor: String,
     pub context: String,
     pub rule: &'static str,
     pub severity: &'static str,
@@ -264,8 +266,14 @@ pub fn redact(line: &str) -> String {
     out
 }
 
-/// Trace d'un texte (empreinte stable pour l'ancre).
+/// Trace d'un texte (empreinte stable pour l'ancre, FNV-1a sur 48 bits).
 fn short_hash(s: &str) -> String {
+    format!("{:012x}", crate::util::fnv64(s.trim().as_bytes()) & 0xffff_ffff_ffff)
+}
+
+/// Trace de l'ancien format d'ancre (`DefaultHasher`, non garanti stable
+/// entre versions de Rust), pour rattacher les commentaires déjà posés.
+fn legacy_short_hash(s: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.trim().hash(&mut h);
@@ -320,6 +328,7 @@ pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
                         n,
                         snippet.chars().take(200).collect::<String>()
                     ),
+                    legacy_anchor: format!("sast:{}:{}:{}", c.def.id, f.path, legacy_short_hash(text)),
                     anchor,
                     rule: c.def.id,
                     severity: c.def.severity,
@@ -351,6 +360,18 @@ mod tests {
     fn rules_hit(path: &str, line: &str) -> Vec<&'static str> {
         let files = [AddedLines { path: path.into(), file_index: 0, lines: vec![(1, line.into())], ignored: false }];
         scan(&files).0.into_iter().map(|f| f.rule).collect()
+    }
+
+    /// Ancre stable (valeur figée : FNV-1a, pas `DefaultHasher`), avec le
+    /// chemin, et l'ancien format conservé pour rattacher l'existant.
+    #[test]
+    fn anchors_are_stable() {
+        assert_eq!(short_hash("  eval(x)  "), format!("{:012x}", crate::util::fnv64(b"eval(x)") & 0xffff_ffff_ffff));
+        assert_eq!(short_hash("eval(x)"), "c1466dc1f2ea");
+        let f = &findings("src/a.js", "eval(userInput);")[0];
+        assert!(f.anchor.starts_with("sast:") && f.anchor.contains(":src/a.js:"), "{}", f.anchor);
+        assert_ne!(f.anchor, f.legacy_anchor);
+        assert!(f.legacy_anchor.ends_with(&legacy_short_hash("eval(userInput);")));
     }
 
     #[test]

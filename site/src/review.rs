@@ -234,10 +234,19 @@ pub struct QualityNotesTemplate {
 
 /// Identifiant HTML stable d'un élément de qualité (d'après son ancre).
 pub fn dom_id(anchor: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    anchor.hash(&mut h);
-    format!("{:016x}", h.finish())
+    format!("{:016x}", crate::util::fnv64(anchor.as_bytes()))
+}
+
+/// Réécrit les ancres de l'ancien format rattachées par
+/// `QualityReport::attach_notes` (couples ancienne, nouvelle ancre).
+pub fn migrate_anchors(conn: &rusqlite::Connection, task_id: i64, pairs: &[(String, String)]) -> rusqlite::Result<()> {
+    for (old, new) in pairs {
+        conn.execute(
+            "UPDATE task_log SET anchor = ?3 WHERE task_id = ?1 AND anchor = ?2",
+            rusqlite::params![task_id, old, new],
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

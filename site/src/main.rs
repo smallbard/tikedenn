@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
         let conn = pool.get()?;
         db::init_app_schema(&conn)?;
         seed_default_admin(&conn)?;
+        auth::warn_invalid_usernames(&conn)?;
     }
 
     let state = AppState {

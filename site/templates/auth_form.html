@@ -6,7 +6,7 @@
 <form method="post" action="{% if is_register %}/register{% else %}/login{% endif %}" class="authform">
   {% if let Some(n) = next %}<input type="hidden" name="next" value="{{ n }}">{% endif %}
   <label>Username (or e-mail to log in)
-    <input name="username" required minlength="3" maxlength="64" autofocus>
+    <input name="username" required{% if is_register %} minlength="3"{% endif %} maxlength="{% if is_register %}32{% else %}64{% endif %}"{% if is_register %} pattern="[A-Za-z0-9._\-]+" title="Letters, digits, '.', '_' or '-'"{% endif %} autofocus>
   </label>
   {% if is_register %}
   <label>E-mail

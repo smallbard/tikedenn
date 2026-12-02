@@ -252,6 +252,34 @@ fn auth_redirect(next: &Option<String>) -> Response {
     .into_response()
 }
 
+/// Nom d'utilisateur valide : 3 à 32 caractères ASCII alphanumériques ou
+/// `.`, `_`, `-`. Pas de `/` (le claimer d'un agent est « utilisateur/token » :
+/// un humain « olivier/claude » se confondrait avec l'agent `claude`
+/// d'`olivier`), ni de `@` (le login accepte nom ou e-mail).
+pub fn is_valid_username(n: &str) -> bool {
+    (3..=32).contains(&n.chars().count())
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Signale au démarrage les comptes existants dont le nom n'est plus
+/// conforme : ils continuent de fonctionner, mais l'admin doit le savoir.
+pub fn warn_invalid_usernames(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT username FROM users ORDER BY id")?;
+    let bad: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .filter(|n| !is_valid_username(n))
+        .collect();
+    for n in &bad {
+        eprintln!(
+            "[tikedenn] Warning: username {n:?} does not follow the naming rules \
+             (3-32 chars among letters, digits, '.', '_', '-'); \
+             the account still works but its identity may be ambiguous in task logs."
+        );
+    }
+    Ok(bad)
+}
+
 #[derive(Deserialize)]
 pub struct RegisterForm {
     username: String,
@@ -276,8 +304,10 @@ pub async fn register(
             error: Some(msg.to_string()),
         })
     };
-    if username.len() < 3 || username.len() > 32 {
-        return fail("Username must be 3 to 32 characters long.");
+    if !is_valid_username(&username) {
+        return fail(
+            "Username must be 3 to 32 characters long, using only letters, digits, '.', '_' or '-'.",
+        );
     }
     if !email.contains('@') {
         return fail("Invalid e-mail address.");
@@ -433,6 +463,41 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn usernames_are_restricted_to_a_safe_charset() {
+        assert!(is_valid_username("olivier"));
+        assert!(is_valid_username("o.le-guyader_2"));
+        assert!(!is_valid_username("olivier/claude"));
+        assert!(!is_valid_username("o@x"));
+        assert!(!is_valid_username("a b"));
+        assert!(!is_valid_username("ab"));
+        assert!(is_valid_username(&"a".repeat(32)));
+        assert!(!is_valid_username(&"a".repeat(33)));
+        // Longueur en caractères : 11 caractères mais 22 octets, refusé pour
+        // son jeu de caractères, pas pour sa longueur.
+        assert!(!is_valid_username("ééééééééééé"));
+        assert!(!is_valid_username("ééé"));
+    }
+
+    #[test]
+    fn non_conforming_existing_accounts_are_reported_not_broken() {
+        let conn = setup();
+        conn.execute(
+            "INSERT INTO users (username, email, pass_hash) VALUES ('olivier/claude', 'oc@x', 'h')",
+            [],
+        )
+        .unwrap();
+        // 'a' et 'b' (trop courts) et 'olivier/claude' sont signalés.
+        assert_eq!(
+            warn_invalid_usernames(&conn).unwrap(),
+            vec!["a".to_string(), "b".into(), "olivier/claude".into()]
+        );
+        let still_there: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_there, 3);
     }
 
     #[test]

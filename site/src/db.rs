@@ -626,18 +626,22 @@ mod tests {
     fn v9_indexes_serve_reverse_deps_and_state_seq() {
         let conn = Connection::open_in_memory().unwrap();
         init_app_schema(&conn).unwrap();
+        // Requêtes littérales, valeurs liées en paramètres (pas de SQL construit par chaînes).
         let plan = |sql: &str| -> String {
-            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            conn.prepare(sql)
                 .unwrap()
-                .query_map([], |r| r.get::<_, String>(3))
+                .query_map([1_i64], |r| r.get::<_, String>(3))
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
                 .join("\n")
         };
-        let deps = plan("SELECT task_id FROM task_deps WHERE depends_on = 1");
+        let deps = plan("EXPLAIN QUERY PLAN SELECT task_id FROM task_deps WHERE depends_on = ?1");
         assert!(deps.contains("idx_task_deps_depends_on"), "{deps}");
-        let seq = plan(&format!("SELECT {} FROM tasks t", crate::workflow::STATE_SEQ_SQL));
+        // Même sous-requête que `workflow::STATE_SEQ_SQL`, la tâche courante en paramètre.
+        assert!(crate::workflow::STATE_SEQ_SQL
+            .contains("(SELECT MAX(l.id) FROM task_log l WHERE l.task_id = t.id AND l.kind = 'move')"));
+        let seq = plan("EXPLAIN QUERY PLAN SELECT MAX(l.id) FROM task_log l WHERE l.task_id = ?1 AND l.kind = 'move'");
         assert!(seq.contains("idx_task_log_task_kind"), "{seq}");
     }
 }

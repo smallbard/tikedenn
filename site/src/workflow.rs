@@ -120,6 +120,18 @@ pub fn blocked_by(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<i64>>
     .collect()
 }
 
+/// État courant d'une tâche (statut) — accès unique pour l'UI et l'API ;
+/// `NotFound` si elle n'existe pas.
+pub fn task_status(conn: &Connection, id: i64) -> WfResult<String> {
+    Ok(task_state(conn, id)?.status)
+}
+
+/// Vérifie qu'un acteur peut écrire sur une tâche (journal, pièces jointes) :
+/// elle existe, et un agent n'écrit pas sur un projet réservé aux humains.
+pub fn check_may_write(conn: &Connection, actor: &Actor, id: i64) -> WfResult {
+    check_agent_allowed(actor, &task_state(conn, id)?)
+}
+
 fn task_state(conn: &Connection, id: i64) -> WfResult<TaskState> {
     let sql = format!(
         "SELECT t.status, t.title, t.claimed_by, {CLAIM_ACTIVE_SQL}, COALESCE(p.agent, '')
@@ -605,6 +617,7 @@ pub fn release(conn: &Connection, actor: &Actor, id: i64, to: Option<&str>, note
 
 fn release_tx(conn: &Connection, actor: &Actor, id: i64, to: Option<&str>, note: Option<&str>) -> WfResult {
     let st = task_state(conn, id)?;
+    check_agent_allowed(actor, &st)?;
     let me = actor.claimer();
     if actor.is_agent() && st.claim_active && st.claimed_by != me {
         return Err(WfError::Conflict(format!("The task is claimed by {}.", st.claimed_by)));

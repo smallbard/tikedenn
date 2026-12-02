@@ -107,6 +107,16 @@ pub fn task_worktree(cfg: &Config, project: &Project, id: i64) -> PathBuf {
     cfg.work_dir().join("worktrees").join(safe_dir_name(&project.name)).join(format!("task-{id}"))
 }
 
+/// Worktree détaché d'un déploiement (merge dans la base, publication),
+/// supprimé à la fin du déploiement ou, à défaut, par `gc_worktrees`.
+pub(crate) fn deploy_worktree(cfg: &Config, project: &Project, id: i64) -> PathBuf {
+    deploy_worktrees_dir(cfg).join(format!("{}-{id}", project.id))
+}
+
+fn deploy_worktrees_dir(cfg: &Config) -> PathBuf {
+    cfg.work_dir().join("worktrees").join("deploy")
+}
+
 pub fn log_file(cfg: &Config, name: &str) -> Result<(PathBuf, std::fs::File)> {
     let dir = cfg.work_dir().join("logs");
     std::fs::create_dir_all(&dir)?;
@@ -839,14 +849,14 @@ fn start_task(
 /// contenant le pid du worker et, sous Linux, l'heure de démarrage du
 /// processus) : supprimé à la fin du traitement, il reste si le worker est
 /// tué, et empêche un autre worker vivant de la machine de reprendre la tâche.
-struct RunningMarker(PathBuf);
+pub(crate) struct RunningMarker(PathBuf);
 
 fn marker_path(cfg: &Config, id: i64) -> PathBuf {
     cfg.work_dir().join("running").join(format!("task-{id}"))
 }
 
 impl RunningMarker {
-    fn create(cfg: &Config, id: i64) -> RunningMarker {
+    pub(crate) fn create(cfg: &Config, id: i64) -> RunningMarker {
         let path = marker_path(cfg, id);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -995,10 +1005,14 @@ const GC_EVERY: Duration = Duration::from_secs(3600);
 /// humain a pu les déplacer sans passer par le déploiement du worker. Ceux
 /// des autres tâches restent (reprise après une revue, une interruption),
 /// mais leur cache de compilation est purgé s'il n'a servi à aucune session
-/// depuis `cache_max_idle_days` ou s'il dépasse `cache_max_gb`.
+/// depuis `cache_max_idle_days` ou s'il dépasse `cache_max_gb`. Supprime
+/// aussi les worktrees de déploiement restés d'un déploiement interrompu
+/// (worker tué) : aucun ne sert hors d'un déploiement en cours.
+/// `running` : tâches que ce worker traite (agents et déploiement).
 fn gc_worktrees(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64], stuck: &mut std::collections::HashSet<PathBuf>) {
     let max_idle = Duration::from_secs(ctx.cfg.worker.cache_max_idle_days * 86_400);
     for (project, repo) in local {
+        gc_deploy_worktrees(ctx, project, repo, running, stuck);
         let dir = ctx.cfg.work_dir().join("worktrees").join(safe_dir_name(&project.name));
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for wt in entries.flatten().map(|e| e.path()) {
@@ -1035,10 +1049,7 @@ fn gc_worktrees(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64], stuck:
                 Err(_) => continue,
             };
             taskenv::stop_leftovers(&wt);
-            if git(repo, &["worktree", "remove", "--force", &wt.to_string_lossy()]).is_err() {
-                let _ = std::fs::remove_dir_all(&wt);
-                let _ = git(repo, &["worktree", "prune"]);
-            }
+            git::remove_worktree(repo, &wt);
             // Jamais la branche de base (tâche dont la branche a été mal renseignée).
             let is_base = is_base_branch(&branch, &project.default_branch)
                 || base_branch(repo, project).is_ok_and(|base| is_base_branch(&branch, &base));
@@ -1055,6 +1066,33 @@ fn gc_worktrees(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64], stuck:
             }
             println!("[#{id}] removed the worktree of a finished or deleted task ({}).", wt.display());
         }
+    }
+}
+
+/// Worktrees de déploiement de `project` qu'aucun déploiement en cours
+/// (de ce worker ou d'un autre worker vivant de la machine) n'utilise.
+fn gc_deploy_worktrees(ctx: &Ctx, project: &Project, repo: &Path, running: &[i64], stuck: &mut std::collections::HashSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(deploy_worktrees_dir(&ctx.cfg)) else { return };
+    let prefix = format!("{}-", project.id);
+    for wt in entries.flatten().map(|e| e.path()) {
+        let Some(id) = wt
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|n| n.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if stuck.contains(&wt) || running.contains(&id) || held_by_live_worker(&ctx.cfg, id) {
+            continue;
+        }
+        git::remove_worktree(repo, &wt);
+        if wt.exists() {
+            eprintln!("[#{id}] could not remove a leftover deploy worktree: {}", taskenv::undeletable_hint(&wt));
+            stuck.insert(wt);
+            continue;
+        }
+        println!("[#{id}] removed a leftover deploy worktree ({}).", wt.display());
     }
 }
 
@@ -1079,6 +1117,8 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
     );
     let mut agents: Vec<(i64, JoinHandle<()>)> = vec![];
     let mut deploying: Option<JoinHandle<()>> = None;
+    // Tâche du déploiement en cours (valable tant que `deploying` est `Some`).
+    let mut deploying_id: Option<i64> = None;
     let mut warned_empty = false;
     let mut pause_announced = false;
     // Suspension des agents depuis le tableau, annoncée une fois.
@@ -1120,7 +1160,10 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
         let mut claimed = false;
         if last_gc.is_none_or(|t| t.elapsed() > GC_EVERY) {
             last_gc = Some(Instant::now());
-            let running: Vec<i64> = agents.iter().map(|(id, _)| *id).collect();
+            let mut running: Vec<i64> = agents.iter().map(|(id, _)| *id).collect();
+            // Le déploiement en cours (merge, rebase par l'agent) : son marqueur
+            // est celui de ce processus, que `held_by_live_worker` ignore.
+            running.extend(deploying_id.filter(|_| deploying.is_some()));
             stuck_worktrees.retain(|wt: &PathBuf| wt.exists());
             gc_worktrees(&ctx, &local, &running, &mut stuck_worktrees);
         }
@@ -1131,6 +1174,7 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
                 Ok(Next::Task(task)) => {
                     let task = *task;
                     claimed = true;
+                    deploying_id = Some(task.summary.id);
                     if let Some((project, repo)) = local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) {
                         let (ctx2, project, repo, agent2) = (ctx.clone(), project.clone(), repo.clone(), opts.agent.clone());
                         deploying = Some(thread::spawn(move || deploy::deploy_and_report(&ctx2, task, &project, &repo, false, &agent2)));
@@ -1154,7 +1198,10 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
         // D'abord les tâches interrompues (worker arrêté pendant qu'un agent
         // travaillait), avant d'en prendre de nouvelles.
         if work && agents.len() < opts.max_parallel {
-            let running: Vec<i64> = agents.iter().map(|(id, _)| *id).collect();
+            let mut running: Vec<i64> = agents.iter().map(|(id, _)| *id).collect();
+            // Le déploiement en cours (merge, rebase par l'agent) : son marqueur
+            // est celui de ce processus, que `held_by_live_worker` ignore.
+            running.extend(deploying_id.filter(|_| deploying.is_some()));
             for (id, project, repo) in interrupted_tasks(&ctx, &local, &running) {
                 if agents.len() >= opts.max_parallel {
                     break;
@@ -1176,6 +1223,7 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
                 Ok(Next::Task(task)) => {
                     let task = *task;
                     claimed = true;
+                    deploying_id = Some(task.summary.id);
                     suspend_announced = false;
                     match local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) {
                         Some((project, repo)) => {
@@ -1547,6 +1595,42 @@ mod tests {
         run(&clone, &["commit", "-q", "--allow-empty", "-m", "local only"]);
         let head = git(&clone, &["rev-parse", "main"]).unwrap();
         (clone, head)
+    }
+
+    #[test]
+    fn leftover_deploy_worktrees_are_collected_unless_a_deploy_uses_them() {
+        let (ctx, _) = fake_ctx("gc-deploy", "http://127.0.0.1:9".into(), "true");
+        let (repo, _) = repo_with_unpushed_main(&ctx.cfg.work_dir().join("repo"));
+        let project = |id| Project {
+            id,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: "main".into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let add = |pid, id| {
+            let wt = deploy_worktree(&ctx.cfg, &project(pid), id);
+            git(&repo, &["worktree", "add", "-q", "--detach", &wt.to_string_lossy(), "origin/main"]).unwrap();
+            wt
+        };
+        let (busy, mine, leftover, other_project) = (add(1, 10), add(1, 11), add(1, 12), add(2, 13));
+        // #10 : deploy of another live worker of the machine (marker of a live process).
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = process_start_time(other.id()).unwrap();
+        std::fs::create_dir_all(ctx.cfg.work_dir().join("running")).unwrap();
+        std::fs::write(marker_path(&ctx.cfg, 10), format!("{} {start}", other.id())).unwrap();
+        let mut stuck = std::collections::HashSet::new();
+        // #11 : this worker's current deploy.
+        gc_deploy_worktrees(&ctx, &project(1), &repo, &[11], &mut stuck);
+        assert!(busy.exists() && mine.exists() && other_project.exists());
+        assert!(!leftover.exists());
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!list.contains(&*leftover.to_string_lossy()), "{list}");
+        assert!(stuck.is_empty());
+        let _ = other.kill();
+        let _ = other.wait();
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 
     #[test]

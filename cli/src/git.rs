@@ -136,6 +136,21 @@ pub fn work_state(dir: &Path, branch: &str) -> WorkState {
     }
 }
 
+/// Supprime le worktree `wt` du dépôt `repo` : `worktree remove --force`,
+/// puis le dossier lui-même s'il reste (worktree déjà désenregistré, fichiers
+/// non suivis récalcitrants), puis `worktree prune` pour oublier un
+/// enregistrement dont le dossier a disparu. Sans erreur : l'appelant vérifie
+/// `wt.exists()` s'il doit le signaler.
+pub fn remove_worktree(repo: &Path, wt: &Path) {
+    if wt.exists() {
+        let _ = git(repo, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+    }
+    if wt.exists() {
+        let _ = std::fs::remove_dir_all(wt);
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+}
+
 pub fn is_clean(dir: &Path) -> bool {
     git(dir, &["status", "--porcelain"]).map(|s| s.is_empty()).unwrap_or(false)
 }

@@ -11,9 +11,12 @@
 use crate::git::{self, base_branch, git, git_ok, remote_branch_exists};
 use crate::redact;
 use crate::render::prompt_markdown;
-use crate::worker::{agent_log_hint, log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome};
+use crate::worker::{
+    agent_log_hint, deploy_worktree, log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome,
+    RunningMarker,
+};
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use tikedenn_common::api::{Project, TaskDetail};
 use tikedenn_common::NO_AGENT;
@@ -64,27 +67,16 @@ struct Deployed {
     summary: String,
 }
 
-/// Merge la branche de la tâche dans la base, dans un worktree détaché
+/// Merge la branche de la tâche dans la base, dans le worktree détaché `wt`
 /// (le clone de l'utilisateur n'est pas touché), et pousse. Renvoie le
-/// worktree (au commit poussé).
-fn merge_and_push(ctx: &Ctx, task: &TaskDetail, repo: &Path, base: &str, dry_run: bool) -> Result<(PathBuf, String)> {
+/// commit poussé (`wt` y est).
+fn merge_and_push(task: &TaskDetail, repo: &Path, wt: &Path, base: &str, dry_run: bool) -> Result<String> {
     let id = task.summary.id;
     let branch = task.summary.branch.trim();
-    let project = task.repo.as_ref().context("The task has no project.")?;
-    let wt = ctx
-        .cfg
-        .work_dir()
-        .join("worktrees")
-        .join("deploy")
-        .join(format!("{}-{id}", project.id));
     // Deux essais : si la base a avancé entre le fetch et le push, on refait le merge.
     for attempt in 0..2 {
         git::fetch(repo)?;
-        if wt.exists() {
-            let _ = git(repo, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
-            let _ = std::fs::remove_dir_all(&wt);
-        }
-        let _ = git(repo, &["worktree", "prune"]);
+        git::remove_worktree(repo, wt);
         std::fs::create_dir_all(wt.parent().unwrap_or(repo))?;
         git(repo, &["worktree", "add", "--detach", &wt.to_string_lossy(), &format!("origin/{base}")])?;
         if !branch.is_empty() {
@@ -96,9 +88,9 @@ fn merge_and_push(ctx: &Ctx, task: &TaskDetail, repo: &Path, base: &str, dry_run
             let remote_head = git(repo, &["rev-parse", "--verify", &format!("refs/remotes/origin/{branch}^{{commit}}")])?;
             let approved = check_approved(branch, &task.approved_sha, &remote_head)?;
             let message = format!("Merge task #{id}: {}\n\nBranch: {branch} ({approved})", task.summary.title);
-            if let Err(e) = git(&wt, &["merge", "--no-ff", "-m", &message, approved]) {
-                let files = git(&wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-                let _ = git(&wt, &["merge", "--abort"]);
+            if let Err(e) = git(wt, &["merge", "--no-ff", "-m", &message, approved]) {
+                let files = git(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+                let _ = git(wt, &["merge", "--abort"]);
                 let detail = if files.trim().is_empty() {
                     format!("{e:#}")
                 } else {
@@ -107,12 +99,12 @@ fn merge_and_push(ctx: &Ctx, task: &TaskDetail, repo: &Path, base: &str, dry_run
                 return Err(MergeConflict { branch: branch.into(), base: base.into(), detail }.into());
             }
         }
-        let head = git(&wt, &["rev-parse", "--short", "HEAD"])?;
+        let head = git(wt, &["rev-parse", "--short", "HEAD"])?;
         if dry_run {
-            return Ok((wt, head));
+            return Ok(head);
         }
-        match git(&wt, &["push", "origin", &format!("HEAD:refs/heads/{base}")]) {
-            Ok(_) => return Ok((wt, head)),
+        match git(wt, &["push", "origin", &format!("HEAD:refs/heads/{base}")]) {
+            Ok(_) => return Ok(head),
             Err(e) if attempt == 0 => eprintln!("[#{id}] push rejected, retrying: {e}"),
             Err(e) => return Err(e),
         }
@@ -158,7 +150,41 @@ fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run:
     if !branch.is_empty() {
         git::ensure_not_base(branch, &base, project)?;
     }
-    let (wt, head) = merge_and_push(ctx, task, repo, &base, dry_run)?;
+    // Le ménage des worktrees (`gc_worktrees`) laisse celui-ci tranquille.
+    let _marker = RunningMarker::create(&ctx.cfg, id);
+    let wt = deploy_worktree(&ctx.cfg, project, id);
+    let result = merge_push_publish(ctx, task, project, repo, &wt, &base, dry_run);
+    // Succès ou échec (conflit, push refusé, publication ratée) : le worktree
+    // de déploiement ne sert plus.
+    git::remove_worktree(repo, &wt);
+    let summary = result?;
+    if !dry_run {
+        // Tâche terminée : son worktree de travail et sa branche locale ne servent plus.
+        let task_wt = task_worktree(&ctx.cfg, project, id);
+        if task_wt.exists() {
+            git::remove_worktree(repo, &task_wt);
+        }
+        if !branch.is_empty() {
+            let _ = git(repo, &["branch", "-D", branch]);
+        }
+    }
+    Ok(Deployed { summary })
+}
+
+/// Merge et push dans le worktree de déploiement `wt`, puis publication.
+/// Renvoie le résumé du déploiement.
+fn merge_push_publish(
+    ctx: &Ctx,
+    task: &TaskDetail,
+    project: &Project,
+    repo: &Path,
+    wt: &Path,
+    base: &str,
+    dry_run: bool,
+) -> Result<String> {
+    let id = task.summary.id;
+    let branch = task.summary.branch.trim();
+    let head = merge_and_push(task, repo, wt, base, dry_run)?;
     let mut summary = if branch.is_empty() {
         format!("No branch to merge; `{base}` is at {head}.")
     } else if dry_run {
@@ -170,31 +196,20 @@ fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run:
     if !name.is_empty() && !dry_run {
         // Publication depuis le clone de l'utilisateur s'il est propre et sur
         // la base (build incrémental), sinon depuis le worktree de déploiement.
-        let dir = if git::current_branch(repo).as_deref() == Some(base.as_str()) && git::is_clean(repo) {
+        let dir = if git::current_branch(repo).as_deref() == Some(base) && git::is_clean(repo) {
             git(repo, &["merge", "--ff-only", &format!("origin/{base}")])?;
-            repo.to_path_buf()
+            repo
         } else {
-            wt.clone()
+            wt
         };
-        publish(ctx, id, name, &dir).map_err(|e| {
+        publish(ctx, id, name, dir).map_err(|e| {
             anyhow::anyhow!("The code was merged into `{base}` ({head}) but publishing failed: {e:#}")
         })?;
         summary.push_str(&format!(" Published with `publish {name}` ({}).", deploy_log_hint(id)));
     } else if !name.is_empty() {
         summary.push_str(&format!(" Would publish with `publish {name}`."));
     }
-    let _ = git(repo, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
-    if !dry_run {
-        // Tâche terminée : son worktree de travail et sa branche locale ne servent plus.
-        let task_wt = task_worktree(&ctx.cfg, project, id);
-        if task_wt.exists() {
-            let _ = git(repo, &["worktree", "remove", "--force", &task_wt.to_string_lossy()]);
-        }
-        if !branch.is_empty() {
-            let _ = git(repo, &["branch", "-D", branch]);
-        }
-    }
-    Ok(Deployed { summary })
+    Ok(summary)
 }
 
 /// Consigne donnée à l'agent pour rebaser la branche d'une tâche approuvée.
@@ -242,6 +257,10 @@ fn operation_in_progress(wt: &Path) -> bool {
 fn rebase_with_agent(ctx: &Ctx, agent: &str, task: &TaskDetail, project: &Project, repo: &Path, c: &MergeConflict) -> Result<String> {
     let id = task.summary.id;
     let (branch, base) = (c.branch.as_str(), c.base.as_str());
+    // Build et tests de l'agent dans le worktree de la tâche : `gc_worktrees`
+    // ne doit pas en vider le cache (ce marqueur protège des autres workers
+    // de la machine ; celui-ci compte le déploiement en cours dans `running`).
+    let _marker = RunningMarker::create(&ctx.cfg, id);
     let wt = task_worktree(&ctx.cfg, project, id);
     prepare_worktree(repo, &wt, branch, base)?;
     // On repart exactement de la branche approuvée (les restes locaux de la
@@ -336,7 +355,10 @@ mod tests {
     use super::{check_approved, deploy};
     use crate::client::Client;
     use crate::config::Config;
-    use crate::worker::Ctx;
+    use crate::git::git;
+    use crate::worker::{deploy_worktree, Ctx};
+    use std::path::Path;
+    use std::process::Command;
     use tikedenn_common::api::{Project, TaskDetail};
 
     #[test]
@@ -376,5 +398,73 @@ mod tests {
         // Aucun commit figé (approbation ancienne, branche changée) : refusé.
         let e = check_approved("b", "", SHA).unwrap_err().to_string();
         assert!(e.contains("No approved commit"), "{e}");
+    }
+
+    fn run(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn the_deploy_worktree_is_removed_whether_the_deploy_succeeds_or_fails() {
+        let dir = std::env::temp_dir().join(format!("tkd-deploy-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (origin, repo) = (dir.join("origin.git"), dir.join("clone"));
+        run(&dir, &["init", "--bare", "-q", &origin.to_string_lossy()]);
+        run(&dir, &["clone", "-q", &origin.to_string_lossy(), &repo.to_string_lossy()]);
+        run(&repo, &["checkout", "-q", "-B", "main"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        run(&repo, &["push", "-q", "origin", "main"]);
+        run(&repo, &["checkout", "-q", "-b", "feat"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        run(&repo, &["push", "-q", "origin", "feat"]);
+        run(&repo, &["checkout", "-q", "main"]);
+        let approved = git(&repo, &["rev-parse", "feat"]).unwrap();
+
+        let mut cfg = Config { url: "http://127.0.0.1:9".into(), token: "t".into(), ..Config::default() };
+        cfg.worker.work_dir = dir.join("work").to_string_lossy().into_owned();
+        let ctx = Ctx::new(cfg.clone(), Client::new(&cfg).unwrap(), "u/a".into());
+        let project = Project {
+            id: 3,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: "main".into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let task = |sha: &str| -> TaskDetail {
+            serde_json::from_value(serde_json::json!({
+                "id": 9, "title": "t", "status": "deploy", "priority": 0, "project_id": 3, "project": "p",
+                "branch": "feat", "claimed_by": null, "claimed_until": null, "claim_active": false,
+                "blocked_by": [], "updated_at": "", "description": "", "acceptance": "", "created_by": null,
+                "created_at": "", "depends_on": [], "repo": null, "files": [], "log": [], "approved_sha": sha,
+            }))
+            .unwrap()
+        };
+        let wt = deploy_worktree(&cfg, &project, 9);
+        let worktrees = || git(&repo, &["worktree", "list", "--porcelain"]).unwrap().matches("worktree ").count();
+        // Leftover of an interrupted deploy: replaced, then removed.
+        std::fs::create_dir_all(wt.join("junk")).unwrap();
+
+        // Failure after the worktree was created (the branch moved after the approval).
+        let e = deploy(&ctx, &task("0123456789abcdef0123456789abcdef01234567"), &project, &repo, true).err().unwrap();
+        assert!(e.to_string().contains("moved after the approval"), "{e:#}");
+        assert!(!wt.exists(), "deploy worktree left after a failure");
+        assert_eq!(worktrees(), 1);
+
+        // Success (dry run: merge without push).
+        let d = deploy(&ctx, &task(&approved), &project, &repo, true).unwrap();
+        assert!(d.summary.contains("merges cleanly"), "{}", d.summary);
+        assert!(!wt.exists(), "deploy worktree left after a success");
+        assert_eq!(worktrees(), 1);
+        // The running marker is gone with the deploy.
+        assert!(!cfg.work_dir().join("running").join("task-9").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -370,32 +370,47 @@ mod tests {
     use crate::config::Config;
     use crate::git::git;
     use crate::worker::{deploy_worktree, Ctx};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use tikedenn_common::api::{Project, TaskDetail};
 
-    #[test]
-    fn a_task_on_the_base_branch_is_never_deployed() {
-        let cfg = Config { url: "http://127.0.0.1:9".into(), token: "t".into(), ..Config::default() };
-        let ctx = Ctx::new(cfg.clone(), Client::new(&cfg).unwrap(), "u/a".into());
-        let project = Project {
-            id: 1,
+    fn test_config() -> Config {
+        Config { url: "http://127.0.0.1:9".into(), token: "t".into(), ..Config::default() }
+    }
+
+    fn ctx(cfg: &Config) -> Ctx {
+        Ctx::new(cfg.clone(), Client::new(cfg).unwrap(), "u/a".into())
+    }
+
+    fn project(id: i64, base: &str, publish_name: &str) -> Project {
+        Project {
+            id,
             name: "p".into(),
             git_repo: String::new(),
-            default_branch: "develop".into(),
-            publish_name: String::new(),
+            default_branch: base.into(),
+            publish_name: publish_name.into(),
             agent: String::new(),
-        };
-        let task: TaskDetail = serde_json::from_value(serde_json::json!({
-            "id": 5, "title": "t", "status": "deploy", "priority": 0, "project_id": 1, "project": "p",
-            "branch": "develop", "claimed_by": null, "claimed_until": null, "claim_active": false,
+        }
+    }
+
+    /// A task in `deploy` on `branch`, approved at `sha`.
+    fn task(id: i64, project_id: i64, branch: &str, sha: &str) -> TaskDetail {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": "t", "status": "deploy", "priority": 0, "project_id": project_id, "project": "p",
+            "branch": branch, "claimed_by": null, "claimed_until": null, "claim_active": false,
             "blocked_by": [], "updated_at": "", "description": "", "acceptance": "", "created_by": null,
-            "created_at": "", "depends_on": [], "repo": null, "files": [], "log": [], "approved_sha": "",
+            "created_at": "", "depends_on": [], "repo": null, "files": [], "log": [], "approved_sha": sha,
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn a_task_on_the_base_branch_is_never_deployed() {
+        let cfg = test_config();
+        let project = project(1, "develop", "");
         // Refusé avant toute opération git (le dépôt n'existe même pas).
         let missing = std::env::temp_dir().join("tkd-no-such-repo");
-        let e = deploy(&ctx, &task, &project, &missing, false).err().unwrap().to_string();
+        let e = deploy(&ctx(&cfg), &task(5, 1, "develop", ""), &project, &missing, false).err().unwrap().to_string();
         assert!(e.contains("base branch"), "{e}");
     }
 
@@ -423,9 +438,11 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    #[test]
-    fn the_deploy_worktree_is_removed_whether_the_deploy_succeeds_or_fails() {
-        let dir = std::env::temp_dir().join(format!("tkd-deploy-wt-{}", std::process::id()));
+    /// Scratch folder `<tmp>/<name>-<pid>` holding a bare `origin.git` and the
+    /// user's `clone`, checked out on `main`, with `feat` pushed one commit ahead.
+    /// Returns the folder, the clone and the `feat` commit.
+    fn origin_and_clone(name: &str) -> (PathBuf, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (origin, repo) = (dir.join("origin.git"), dir.join("clone"));
@@ -438,41 +455,30 @@ mod tests {
         run(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
         run(&repo, &["push", "-q", "origin", "feat"]);
         run(&repo, &["checkout", "-q", "main"]);
-        let approved = git(&repo, &["rev-parse", "feat"]).unwrap();
+        let feat = git(&repo, &["rev-parse", "feat"]).unwrap();
+        (dir, repo, feat)
+    }
 
-        let mut cfg = Config { url: "http://127.0.0.1:9".into(), token: "t".into(), ..Config::default() };
+    #[test]
+    fn the_deploy_worktree_is_removed_whether_the_deploy_succeeds_or_fails() {
+        let (dir, repo, approved) = origin_and_clone("tkd-deploy-wt");
+        let mut cfg = test_config();
         cfg.worker.work_dir = dir.join("work").to_string_lossy().into_owned();
-        let ctx = Ctx::new(cfg.clone(), Client::new(&cfg).unwrap(), "u/a".into());
-        let project = Project {
-            id: 3,
-            name: "p".into(),
-            git_repo: String::new(),
-            default_branch: "main".into(),
-            publish_name: String::new(),
-            agent: String::new(),
-        };
-        let task = |sha: &str| -> TaskDetail {
-            serde_json::from_value(serde_json::json!({
-                "id": 9, "title": "t", "status": "deploy", "priority": 0, "project_id": 3, "project": "p",
-                "branch": "feat", "claimed_by": null, "claimed_until": null, "claim_active": false,
-                "blocked_by": [], "updated_at": "", "description": "", "acceptance": "", "created_by": null,
-                "created_at": "", "depends_on": [], "repo": null, "files": [], "log": [], "approved_sha": sha,
-            }))
-            .unwrap()
-        };
+        let ctx = ctx(&cfg);
+        let project = project(3, "main", "");
         let wt = deploy_worktree(&cfg, &project, 9);
         let worktrees = || git(&repo, &["worktree", "list", "--porcelain"]).unwrap().matches("worktree ").count();
         // Leftover of an interrupted deploy: replaced, then removed.
         std::fs::create_dir_all(wt.join("junk")).unwrap();
 
         // Failure after the worktree was created (the branch moved after the approval).
-        let e = deploy(&ctx, &task("0123456789abcdef0123456789abcdef01234567"), &project, &repo, true).err().unwrap();
+        let e = deploy(&ctx, &task(9, 3, "feat", SHA), &project, &repo, true).err().unwrap();
         assert!(e.to_string().contains("moved after the approval"), "{e:#}");
         assert!(!wt.exists(), "deploy worktree left after a failure");
         assert_eq!(worktrees(), 1);
 
         // Success (dry run: merge without push).
-        let d = deploy(&ctx, &task(&approved), &project, &repo, true).unwrap();
+        let d = deploy(&ctx, &task(9, 3, "feat", &approved), &project, &repo, true).unwrap();
         assert!(d.summary.contains("merges cleanly"), "{}", d.summary);
         assert!(!wt.exists(), "deploy worktree left after a success");
         assert_eq!(worktrees(), 1);
@@ -483,27 +489,14 @@ mod tests {
 
     #[test]
     fn publishing_uses_the_deploy_worktree_and_a_failure_after_the_push_says_so() {
-        let dir = std::env::temp_dir().join(format!("tkd-deploy-publish-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (origin, repo) = (dir.join("origin.git"), dir.join("clone"));
-        run(&dir, &["init", "--bare", "-q", &origin.to_string_lossy()]);
-        run(&dir, &["clone", "-q", &origin.to_string_lossy(), &repo.to_string_lossy()]);
-        run(&repo, &["checkout", "-q", "-B", "main"]);
-        run(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
-        run(&repo, &["push", "-q", "origin", "main"]);
-        run(&repo, &["checkout", "-q", "-b", "feat"]);
-        run(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
-        run(&repo, &["push", "-q", "origin", "feat"]);
-        run(&repo, &["checkout", "-q", "main"]);
+        let (dir, repo, approved) = origin_and_clone("tkd-deploy-publish");
         // The user's clone: on the base, clean, but with an unpushed commit
         // (diverges from the merge: `--ff-only` would fail).
         run(&repo, &["commit", "-q", "--allow-empty", "-m", "local"]);
         let local = git(&repo, &["rev-parse", "HEAD"]).unwrap();
-        let approved = git(&repo, &["rev-parse", "feat"]).unwrap();
 
         let out = dir.join("publish-dir");
-        let mut cfg = Config { url: "http://127.0.0.1:9".into(), token: "t".into(), ..Config::default() };
+        let mut cfg = test_config();
         cfg.worker.work_dir = dir.join("work").to_string_lossy().into_owned();
         // Records the `--repo` folder and its HEAD, then fails.
         let script = format!(
@@ -511,24 +504,9 @@ mod tests {
             out.display()
         );
         cfg.worker.publish_command = vec!["sh".into(), "-c".into(), script, "sh".into()];
-        let ctx = Ctx::new(cfg.clone(), Client::new(&cfg).unwrap(), "u/a".into());
-        let project = Project {
-            id: 4,
-            name: "p".into(),
-            git_repo: String::new(),
-            default_branch: "main".into(),
-            publish_name: "site".into(),
-            agent: String::new(),
-        };
-        let task: TaskDetail = serde_json::from_value(serde_json::json!({
-            "id": 11, "title": "t", "status": "deploy", "priority": 0, "project_id": 4, "project": "p",
-            "branch": "feat", "claimed_by": null, "claimed_until": null, "claim_active": false,
-            "blocked_by": [], "updated_at": "", "description": "", "acceptance": "", "created_by": null,
-            "created_at": "", "depends_on": [], "repo": null, "files": [], "log": [], "approved_sha": approved,
-        }))
-        .unwrap();
+        let project = project(4, "main", "site");
 
-        let e = deploy(&ctx, &task, &project, &repo, false).err().unwrap();
+        let e = deploy(&ctx(&cfg), &task(11, 4, "feat", &approved), &project, &repo, false).err().unwrap();
         let failed = e.downcast_ref::<PublishFailed>().unwrap_or_else(|| panic!("not a publish failure: {e:#}"));
         let msg = failed.to_string();
         assert!(msg.contains("Merged `feat` into `main`") && msg.contains("pushed") && msg.contains("Publish failed"), "{msg}");

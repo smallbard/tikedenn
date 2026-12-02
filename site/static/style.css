@@ -323,7 +323,9 @@ form.delete-task { margin-top: 1.2rem; }
 .diff > span { display: block; white-space: pre; padding: 0 0.8rem; border-left: 3px solid transparent; min-height: 1.3em; }
 .diff > .diff-add { background: rgba(46, 160, 67, 0.16); border-left-color: #3fb950; }
 .diff > .diff-del { background: rgba(248, 81, 73, 0.14); border-left-color: #f85149; }
-.diff > .diff-hdr { background: var(--bg); color: var(--muted); }
+.diff > .diff-hdr { background: rgba(56, 139, 253, 0.12); color: #8b949e; }
+.diff > .diff-hdr:not(:first-child) { margin-top: 0.4rem; border-top: 1px solid rgba(139, 148, 158, 0.25); }
+.diff > .diff-eof { color: #8b949e; font-style: italic; font-size: 0.75rem; }
 /* Badge « token configuré » sur la carte projet */
 .token-badge { margin-left: 0.4rem; color: #6e7781; cursor: help; }
 

@@ -69,15 +69,20 @@
   <thead><tr><th>Function</th><th>Location</th><th title="Cyclomatic complexity">Cyclomatic</th><th>Δ</th><th title="Cognitive complexity">Cognitive</th><th>Δ</th><th>Review</th></tr></thead>
   <tbody>
   {% for f in q.functions %}
-  <tr>
-    <td><code>{{ f.name }}</code></td>
-    <td><a class="goto-file" href="#file-{{ f.file_index }}">{{ f.path }}:{{ f.start }}-{{ f.end }}</a></td>
+  {% let qn_id = crate::review::dom_id(f.anchor.as_str()) %}
+  <tr class="q-row" title="Show the code and comment">
+    <td><span class="q-caret">▸</span> <code>{{ f.name }}</code></td>
+    <td><a class="goto-file" href="#file-{{ f.file_index }}" data-line="{{ f.start }}" data-end="{{ f.end }}">{{ f.path }}:{{ f.start }}-{{ f.end }}</a></td>
     <td class="num"><span class="lvl lvl-{{ f.level() }}">{{ f.complexity }}</span></td>
     <td class="num delta">{{ f.delta() }}</td>
     <td class="num"><span class="lvl lvl-{{ f.cognitive_level() }}">{{ f.cognitive }}</span></td>
     <td class="num delta">{{ f.cognitive_delta() }}</td>
-    <td class="q-review">{% let qn_task = task.id %}{% let qn_anchor = f.anchor.clone() %}{% let qn_context = f.context.clone() %}{% let qn_notes = f.notes.clone() %}{% let qn_open = false %}{% include "quality_notes.html" %}</td>
+    <td class="q-review"><span class="qn-count" id="qn-count-{{ qn_id }}">💬{% if !f.notes.is_empty() %} {{ f.notes.len() }}{% endif %}</span></td>
   </tr>
+  <tr class="q-detail" hidden><td colspan="7">
+    {% let cv_lines = f.code.clone() %}{% include "code_view.html" %}
+    {% let qn_task = task.id %}{% let qn_anchor = f.anchor.clone() %}{% let qn_context = f.context.clone() %}{% let qn_notes = f.notes.clone() %}{% let qn_oob = false %}{% include "quality_notes.html" %}
+  </td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -94,25 +99,37 @@
   <thead><tr><th>Lines</th><th>Copies</th><th>Added code</th><th>Also in</th><th>Review</th></tr></thead>
   <tbody>
   {% for d in q.duplicates %}
-  <tr>
-    <td class="num">{{ d.lines }}</td>
+  {% let qn_id = crate::review::dom_id(d.anchor.as_str()) %}
+  <tr class="q-row" title="Compare the copies and comment">
+    <td class="num"><span class="q-caret">▸</span> {{ d.lines }}</td>
     <td class="num">{{ d.others.len() + 1 }}</td>
-    <td>
-      <a class="goto-file" href="#file-{% if let Some(i) = d.here.file_index %}{{ i }}{% endif %}">{{ d.here.path }}:{{ d.here.start }}-{{ d.here.end }}</a>
-      <details class="q-snippet"><summary>Code</summary><pre>{{ d.here.snippet }}</pre></details>
-    </td>
+    <td><a class="goto-file" href="#file-{% if let Some(i) = d.here.file_index %}{{ i }}{% endif %}" data-line="{{ d.here.start }}" data-end="{{ d.here.end }}">{{ d.here.path }}:{{ d.here.start }}-{{ d.here.end }}</a></td>
     <td>
       {% for o in d.others %}
       <div class="dup-loc">
-        {% if let Some(i) = o.file_index %}<a class="goto-file" href="#file-{{ i }}">{{ o.path }}:{{ o.start }}-{{ o.end }}</a>{% else %}<code>{{ o.path }}:{{ o.start }}-{{ o.end }}</code>{% endif %}
+        {% if let Some(i) = o.file_index %}<a class="goto-file" href="#file-{{ i }}" data-line="{{ o.start }}" data-end="{{ o.end }}">{{ o.path }}:{{ o.start }}-{{ o.end }}</a>{% else %}<code>{{ o.path }}:{{ o.start }}-{{ o.end }}</code>{% endif %}
         <span class="dup-kind {% if o.identical %}same{% else %}close{% endif %}">{% if o.identical %}identical{% else %}similar{% endif %}</span>
         {% if o.in_diff %}<span class="dup-kind new">also added</span>{% endif %}
-        <details class="q-snippet"><summary>Code</summary><pre>{{ o.snippet }}</pre></details>
       </div>
       {% endfor %}
     </td>
-    <td class="q-review">{% let qn_task = task.id %}{% let qn_anchor = d.anchor.clone() %}{% let qn_context = d.context.clone() %}{% let qn_notes = d.notes.clone() %}{% let qn_open = false %}{% include "quality_notes.html" %}</td>
+    <td class="q-review"><span class="qn-count" id="qn-count-{{ qn_id }}">💬{% if !d.notes.is_empty() %} {{ d.notes.len() }}{% endif %}</span></td>
   </tr>
+  <tr class="q-detail" hidden><td colspan="5">
+    <div class="dup-compare">
+      <div>
+        <div class="dup-head"><code>{{ d.here.path }}:{{ d.here.start }}-{{ d.here.end }}</code> <span class="dup-kind new">added</span></div>
+        {% let cv_lines = d.here.code.clone() %}{% include "code_view.html" %}
+      </div>
+      {% for o in d.others %}
+      <div>
+        <div class="dup-head"><code>{{ o.path }}:{{ o.start }}-{{ o.end }}</code> <span class="dup-kind {% if o.identical %}same{% else %}close{% endif %}">{% if o.identical %}identical{% else %}similar{% endif %}</span></div>
+        {% let cv_lines = o.code.clone() %}{% include "code_view.html" %}
+      </div>
+      {% endfor %}
+    </div>
+    {% let qn_task = task.id %}{% let qn_anchor = d.anchor.clone() %}{% let qn_context = d.context.clone() %}{% let qn_notes = d.notes.clone() %}{% let qn_oob = false %}{% include "quality_notes.html" %}
+  </td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -129,13 +146,18 @@
   <thead><tr><th>Severity</th><th>Issue</th><th>Location</th><th>Code</th><th>Review</th></tr></thead>
   <tbody>
   {% for f in q.findings %}
-  <tr>
-    <td><span class="sev sev-{{ f.severity }}">{{ f.severity }}</span></td>
+  {% let qn_id = crate::review::dom_id(f.anchor.as_str()) %}
+  <tr class="q-row" title="Show the code and comment">
+    <td><span class="q-caret">▸</span> <span class="sev sev-{{ f.severity }}">{{ f.severity }}</span></td>
     <td title="Rule {{ f.rule }}">{{ f.title }} <a class="cwe" href="{{ f.cwe_url() }}" target="_blank" rel="noopener">{{ f.cwe }}</a></td>
-    <td><a class="goto-file" href="#file-{{ f.file_index }}">{{ f.path }}:{{ f.line }}</a></td>
+    <td><a class="goto-file" href="#file-{{ f.file_index }}" data-line="{{ f.line }}" data-end="{{ f.line }}">{{ f.path }}:{{ f.line }}</a></td>
     <td><code class="sast-code">{{ f.snippet }}</code></td>
-    <td class="q-review">{% let qn_task = task.id %}{% let qn_anchor = f.anchor.clone() %}{% let qn_context = f.context.clone() %}{% let qn_notes = f.notes.clone() %}{% let qn_open = false %}{% include "quality_notes.html" %}</td>
+    <td class="q-review"><span class="qn-count" id="qn-count-{{ qn_id }}">💬{% if !f.notes.is_empty() %} {{ f.notes.len() }}{% endif %}</span></td>
   </tr>
+  <tr class="q-detail" hidden><td colspan="5">
+    {% let cv_lines = f.code.clone() %}{% include "code_view.html" %}
+    {% let qn_task = task.id %}{% let qn_anchor = f.anchor.clone() %}{% let qn_context = f.context.clone() %}{% let qn_notes = f.notes.clone() %}{% let qn_oob = false %}{% include "quality_notes.html" %}
+  </td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -157,7 +179,7 @@
   {% if f.binary %}
   <p class="empty">Binary file differs.</p>
   {% else %}
-  <pre class="diff">{% for l in f.lines %}<span class="diff-{{ l.kind }}">{{ l.html|safe }}</span>{% endfor %}</pre>
+  <pre class="diff">{% for l in f.lines %}<span class="diff-{{ l.kind }}"{% if let Some(n) = l.new_no %} data-n="{{ n }}"{% endif %}>{{ l.html|safe }}</span>{% endfor %}</pre>
   {% endif %}
 </details>
 {% endfor %}

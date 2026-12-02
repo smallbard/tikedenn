@@ -29,6 +29,9 @@ pub struct DiffLine {
     pub kind: &'static str,
     /// Contenu HTML de la ligne, échappé et coloré si possible.
     pub html: String,
+    /// Numéro dans la nouvelle version (lignes ajoutées et de contexte) :
+    /// cible des liens des onglets de qualité.
+    pub new_no: Option<u32>,
 }
 
 /// Un fichier modifié, avec ses lignes de diff.
@@ -111,7 +114,8 @@ fn patch_lines(patch: &Patch, colored: &Colored) -> Result<(Vec<DiffLine>, Vec<(
                 _ => pick(&colored.new, line.new_lineno()),
             }
             .unwrap_or_else(|| highlight::escape(String::from_utf8_lossy(line.content()).trim_end()));
-            lines.push(DiffLine { kind, html });
+            let new_no = if kind == "add" || kind == "ctx" { line.new_lineno() } else { None };
+            lines.push(DiffLine { kind, html, new_no });
         }
     }
     Ok((lines, added, deleted))
@@ -204,6 +208,49 @@ fn quality_corpus(repo: &Repository, tree: &git2::Tree, changed: &[quality::Chan
         out.push(quality::Source { path, text });
     }
     (out, truncated)
+}
+
+/// Lignes de contexte autour d'un constat de sécurité.
+const FINDING_CONTEXT: usize = 4;
+
+/// Extraits de code colorés des éléments des onglets de qualité (affichés
+/// quand on déplie leur ligne).
+fn fill_excerpts(
+    q: &mut QualityReport,
+    sources: &HashMap<String, (String, HashSet<usize>)>,
+    others: &[quality::Source],
+) {
+    let none = HashSet::new();
+    let others: HashMap<&str, &str> = others.iter().map(|o| (o.path.as_str(), o.text.as_str())).collect();
+    let lookup = |path: &str| {
+        sources
+            .get(path)
+            .map(|(t, a)| (t.as_str(), a))
+            .or_else(|| others.get(path).map(|t| (*t, &none)))
+    };
+    let mut ex = highlight::Excerpts::new(HIGHLIGHT_BUDGET);
+    for f in &mut q.functions {
+        if let Some((text, added)) = lookup(&f.path) {
+            f.code = ex.excerpt(&f.path, text, f.start, f.end, added, None);
+        }
+    }
+    for d in &mut q.duplicates {
+        for loc in std::iter::once(&mut d.here).chain(d.others.iter_mut()) {
+            if let Some((text, added)) = lookup(&loc.path) {
+                loc.code = ex.excerpt(&loc.path, text, loc.start, loc.end, added, None);
+            }
+        }
+    }
+    for f in &mut q.findings {
+        if let Some((text, added)) = lookup(&f.path) {
+            let start = f.line.saturating_sub(FINDING_CONTEXT);
+            f.code = ex.excerpt(&f.path, text, start, f.line + FINDING_CONTEXT, added, Some(f.line));
+            // Le secret reste masqué dans l'extrait aussi.
+            if let (Some(masked), Some(l)) = (&f.masked_line, f.code.iter_mut().find(|l| l.mark)) {
+                l.html = highlight::escape(masked);
+            }
+        }
+    }
 }
 
 /// Diff calculé : base utilisée, fichiers, rapport de qualité.
@@ -323,6 +370,9 @@ fn compute_branch_diff(
     let mut budget = HIGHLIGHT_BUDGET;
     let mut changed: Vec<quality::Changed> = vec![];
     let mut sast_input: Vec<sast::AddedLines> = vec![];
+    // Nouvelle version et lignes ajoutées des fichiers modifiés : extraits de
+    // code des lignes dépliées des onglets de qualité.
+    let mut sources: HashMap<String, (String, HashSet<usize>)> = HashMap::new();
     for (idx, delta) in diff.deltas().enumerate() {
         let path = delta
             .new_file()
@@ -357,7 +407,11 @@ fn compute_branch_diff(
         }
         let added_count = added.len();
         if !added.is_empty() {
-            let ignored = blob_text(&repo, delta.new_file().id()).is_some_and(|t| sast::file_ignored(&t));
+            let text = blob_text(&repo, delta.new_file().id());
+            let ignored = text.as_deref().is_some_and(sast::file_ignored);
+            if let Some(text) = text {
+                sources.insert(path.clone(), (text, added.iter().map(|(n, _)| *n).collect()));
+            }
             sast_input.push(sast::AddedLines { path: path.clone(), file_index: files.len(), lines: added, ignored });
         }
         files.push(DiffFile {
@@ -371,6 +425,7 @@ fn compute_branch_diff(
     let (others, truncated) = quality_corpus(&repo, &head_tree, &changed);
     let mut quality = quality::analyze(&changed, &others, truncated);
     (quality.findings, quality.findings_total) = sast::scan(&sast_input);
+    fill_excerpts(&mut quality, &sources, &others);
     Ok(BranchDiff { base, files, quality })
 }
 

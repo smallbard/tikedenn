@@ -1,0 +1,4 @@
+<!-- Extrait de code d'une ligne dépliée des onglets de qualité (cv_lines) :
+     numéros de ligne, lignes ajoutées et ligne visée marquées. Le HTML est
+     échappé (et coloré) par highlight.rs. -->
+{% if cv_lines.is_empty() %}<p class="empty">Code not available.</p>{% else %}<pre class="q-code">{% for c in cv_lines.iter() %}<span class="{% if c.added %}add{% endif %}{% if c.mark %} hit{% endif %}"><i>{% if c.no > 0 %}{{ c.no }}{% endif %}</i>{{ c.html|safe }}</span>{% endfor %}</pre>{% endif %}{# nosec : HTML échappé par highlight.rs #}

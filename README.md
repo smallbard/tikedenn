@@ -76,15 +76,17 @@ these transitions are reserved for humans (enforced by the server).
     deserialization, disabled TLS checks, weak crypto… with severity and CWE.
     A line containing `nosec` or `sast-ignore` is skipped, a file containing
     `sast-ignore-file` too;
-  - **Diff**: the files with syntax highlighting; items of the other tabs
-    link to their file.
+  - **Diff**: the files with syntax highlighting.
 
-  Every item takes **review comments** (no page reload): they go to the task
-  log with their location, so the agent reads them when the task comes back.
+  Clicking a row **expands** it: the code concerned (highlighted, added lines
+  marked, copies side by side for duplicates) with its **review comments** and
+  a form to add one (no page reload). Comments go to the task log with their
+  location, so the agent reads them when the task comes back. Location links
+  open the Diff tab on the line concerned.
   The analysis is lexical (no parser): approximate, and SAST findings are to
   be confirmed by reading the code.
 
-  ![Diff page: summary cards above the Complexity, Duplicated code, Security (SAST) and Diff tabs, with a review comment](docs/quality.png)
+  ![Diff page: summary cards above the Complexity, Duplicated code, Security (SAST) and Diff tabs; a row expanded with its code and a review comment](docs/quality.png)
 - **Shared projects**: git repository (+ personal token for a private https
   repository), base branch (main/master by default), `publish` name and
   **agent**: the worker's default, Claude Code, pi, or *None* — a project

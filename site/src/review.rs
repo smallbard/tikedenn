@@ -161,10 +161,20 @@ pub fn quality_notes(conn: &rusqlite::Connection, task_id: i64) -> rusqlite::Res
 #[template(path = "quality_notes.html")]
 pub struct QualityNotesTemplate {
     pub qn_task: i64,
+    pub qn_id: String,
     pub qn_anchor: String,
     pub qn_context: String,
     pub qn_notes: Vec<Note>,
-    pub qn_open: bool,
+    /// Met aussi à jour le compteur de la ligne du tableau (réponse htmx).
+    pub qn_oob: bool,
+}
+
+/// Identifiant HTML stable d'un élément de qualité (d'après son ancre).
+pub fn dom_id(anchor: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    anchor.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 #[derive(Deserialize)]
@@ -214,9 +224,10 @@ pub async fn add_quality_note(
     let notes = quality_notes(&conn, id)?.remove(anchor).unwrap_or_default();
     Ok(render(&QualityNotesTemplate {
         qn_task: id,
+        qn_id: dom_id(anchor),
         qn_anchor: anchor.to_string(),
         qn_context: context,
         qn_notes: notes,
-        qn_open: true,
+        qn_oob: true,
     }))
 }

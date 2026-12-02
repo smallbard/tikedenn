@@ -4,6 +4,7 @@
 //! le dépôt). Analyse lexicale indépendante du langage, à la manière de
 //! lizard : approximative, mais sans arbre syntaxique ni dépendance.
 
+use crate::highlight::CodeLine;
 use crate::review::Note;
 use crate::sast::Finding;
 use std::collections::hash_map::DefaultHasher;
@@ -668,7 +669,8 @@ pub struct Loc {
     /// Le bloc fait partie des lignes ajoutées par la branche.
     pub in_diff: bool,
     pub file_index: Option<usize>,
-    pub snippet: String,
+    /// Code du bloc (rempli par `git_diff`, qui colore les extraits).
+    pub code: Vec<CodeLine>,
 }
 
 /// Bloc de code ajouté dupliqué ailleurs.
@@ -697,6 +699,8 @@ pub struct ComplexityItem {
     /// fonction nouvelle).
     pub before: Option<(u32, u32)>,
     pub notes: Vec<Note>,
+    /// Code de la fonction (rempli par `git_diff`).
+    pub code: Vec<CodeLine>,
 }
 
 /// Seuils usuels (McCabe / SonarQube) : 1–10 simple, 11–20 modérée,
@@ -840,18 +844,6 @@ impl QualityReport {
 const MAX_FUNCTIONS: usize = 40;
 /// Blocs dupliqués affichés au plus.
 const MAX_DUPLICATES: usize = 30;
-/// Lignes d'extrait affichées par bloc.
-const SNIPPET_LINES: usize = 40;
-
-fn snippet(text: &str, start: usize, end: usize) -> String {
-    let n = end + 1 - start;
-    let mut s: Vec<&str> = text.lines().skip(start - 1).take(n.min(SNIPPET_LINES)).collect();
-    if n > SNIPPET_LINES {
-        s.push("…");
-    }
-    s.join("\n")
-}
-
 /// Fonctions touchées par les lignes ajoutées d'un fichier.
 fn touched_functions(c: &Changed, lang: Lang) -> Vec<ComplexityItem> {
     let Some(new) = c.new_text.as_deref() else { return vec![] };
@@ -881,6 +873,7 @@ fn touched_functions(c: &Changed, lang: Lang) -> Vec<ComplexityItem> {
             cognitive: f.cognitive,
             before,
             notes: vec![],
+            code: vec![],
         });
     }
     out
@@ -889,7 +882,6 @@ fn touched_functions(c: &Changed, lang: Lang) -> Vec<ComplexityItem> {
 /// Fichier du corpus de duplication.
 struct CorpusFile<'a> {
     path: &'a str,
-    text: &'a str,
     sig: Vec<SigLine>,
     /// Index dans `changed` si le fichier est modifié par la branche.
     changed: Option<usize>,
@@ -924,12 +916,12 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
     let mut corpus: Vec<CorpusFile> = vec![];
     for (ci, c) in changed.iter().enumerate() {
         if let (Some(lang), Some(text)) = (lang_of(&c.path), c.new_text.as_deref()) {
-            corpus.push(CorpusFile { path: &c.path, text, sig: sig_lines(text, lang), changed: Some(ci) });
+            corpus.push(CorpusFile { path: &c.path, sig: sig_lines(text, lang), changed: Some(ci) });
         }
     }
     for o in others {
         if let Some(lang) = lang_of(&o.path) {
-            corpus.push(CorpusFile { path: &o.path, text: &o.text, sig: sig_lines(&o.text, lang), changed: None });
+            corpus.push(CorpusFile { path: &o.path, sig: sig_lines(&o.text, lang), changed: None });
         }
     }
     report.scanned_files = corpus.len();
@@ -1039,7 +1031,7 @@ fn make_loc(corpus: &[CorpusFile], changed: &[Changed], g: usize, t: usize, len:
         identical,
         in_diff: c.map_or(false, |c| (start..=end).any(|l| c.added.contains(&l))),
         file_index: c.map(|c| c.file_index),
-        snippet: snippet(f.text, start, end),
+        code: vec![],
     }
 }
 

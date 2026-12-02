@@ -184,15 +184,39 @@
       return;
     }
     var link = e.target.closest && e.target.closest('a.goto-file');
-    if (!link) return;
-    var target = document.getElementById(link.getAttribute('href').slice(1));
-    if (!target) return;
-    e.preventDefault();
-    showTab('diff');
-    remember('diff');
-    target.open = true;
-    target.scrollIntoView({ block: 'start' });
+    if (link) {
+      var file = document.getElementById(link.getAttribute('href').slice(1));
+      if (!file) return;
+      e.preventDefault();
+      showTab('diff');
+      remember('diff');
+      file.open = true;
+      gotoLines(file, +link.dataset.line || 0, +link.dataset.end || 0);
+      return;
+    }
+    // Ligne d'un tableau de qualité : déplie le code et les commentaires.
+    var row = e.target.closest && e.target.closest('tr.q-row');
+    if (row && !e.target.closest('a, button, input, textarea')) {
+      var detail = row.nextElementSibling;
+      if (!detail || !detail.classList.contains('q-detail')) return;
+      detail.hidden = !detail.hidden;
+      row.classList.toggle('open', !detail.hidden);
+    }
   });
+
+  // Fait défiler le diff du fichier jusqu'à la ligne `line` (première ligne
+  // affichée à partir de celle-ci) et surligne les lignes line..end.
+  function gotoLines(file, line, end) {
+    var lines = file.querySelectorAll('.diff > span[data-n]');
+    var target = null;
+    document.querySelectorAll('.diff > span.flash').forEach(function (l) { l.classList.remove('flash'); });
+    lines.forEach(function (l) {
+      var n = +l.dataset.n;
+      if (!target && n >= line) target = l;
+      if (line && n >= line && n <= Math.max(end, line)) l.classList.add('flash');
+    });
+    (target || file).scrollIntoView({ block: target ? 'center' : 'start' });
+  }
 
   document.addEventListener('DOMContentLoaded', function () {
     if (document.querySelector('.tabs .tab')) {

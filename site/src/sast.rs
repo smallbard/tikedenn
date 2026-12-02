@@ -7,6 +7,7 @@
 //! `sast-ignore-file` aussi (ce fichier-ci : ses règles et tests se
 //! détecteraient eux-mêmes).
 
+use crate::highlight::CodeLine;
 use crate::quality::{lang_of, Lang};
 use crate::review::Note;
 use fancy_regex::Regex;
@@ -168,7 +169,11 @@ pub struct Finding {
     pub line: usize,
     /// Ligne concernée (secret masqué).
     pub snippet: String,
+    /// Ligne complète au secret masqué (règles de secrets).
+    pub masked_line: Option<String>,
     pub notes: Vec<Note>,
+    /// Lignes autour du constat (rempli par `git_diff`).
+    pub code: Vec<CodeLine>,
 }
 
 impl Finding {
@@ -254,8 +259,8 @@ pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
                 {
                     continue;
                 }
-                let snippet = if c.def.secret { mask(text, m.start(), m.end()) } else { text.clone() };
-                let snippet = snippet.trim().to_string();
+                let masked_line = c.def.secret.then(|| mask(text, m.start(), m.end()));
+                let snippet = masked_line.as_deref().unwrap_or(text).trim().to_string();
                 let anchor = format!("sast:{}:{}:{}", c.def.id, f.path, short_hash(text));
                 if !seen.insert(anchor.clone()) {
                     continue;
@@ -279,7 +284,9 @@ pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
                     file_index: f.file_index,
                     line: *n,
                     snippet,
+                    masked_line,
                     notes: vec![],
+                    code: vec![],
                 });
             }
         }

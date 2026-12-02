@@ -61,12 +61,77 @@ pub fn highlight_lines(path: &str, text: &str, upto: usize) -> Option<Vec<String
     let theme = theme();
     let default_fg = theme.settings.foreground.unwrap_or(Color::WHITE);
     let mut h = HighlightLines::new(syntax, theme);
-    let mut out = Vec::with_capacity(upto);
+    let mut out = Vec::with_capacity(upto.min(4096));
     for line in LinesWithEndings::from(text).take(upto) {
         let regions = h.highlight_line(line, syntaxes()).ok()?;
         out.push(line_html(&regions, default_fg));
     }
     Some(out)
+}
+
+/// Ligne d'un extrait de code (ligne dépliée d'un tableau de qualité).
+#[derive(Clone, Debug)]
+pub struct CodeLine {
+    pub no: usize,
+    /// Contenu HTML, échappé et coloré si possible.
+    pub html: String,
+    /// Ligne ajoutée par la branche.
+    pub added: bool,
+    /// Ligne visée (constat de sécurité).
+    pub mark: bool,
+}
+
+/// Lignes affichées au plus par extrait.
+const MAX_EXCERPT_LINES: usize = 400;
+
+/// Fabrique d'extraits colorés : chaque fichier n'est coloré qu'une fois,
+/// dans la limite d'un budget d'octets (au-delà, extraits sans couleurs).
+pub struct Excerpts {
+    colored: std::collections::HashMap<String, Option<Vec<String>>>,
+    budget: usize,
+}
+
+impl Excerpts {
+    pub fn new(budget: usize) -> Self {
+        Excerpts { colored: Default::default(), budget }
+    }
+
+    /// Lignes `start..=end` (à partir de 1) de `text`.
+    pub fn excerpt(
+        &mut self,
+        path: &str,
+        text: &str,
+        start: usize,
+        end: usize,
+        added: &std::collections::HashSet<usize>,
+        mark: Option<usize>,
+    ) -> Vec<CodeLine> {
+        let budget = &mut self.budget;
+        let colored = self.colored.entry(path.to_string()).or_insert_with(|| {
+            if text.len() > *budget {
+                return None;
+            }
+            *budget -= text.len();
+            highlight_lines(path, text, usize::MAX)
+        });
+        let start = start.max(1);
+        let mut out: Vec<CodeLine> = text
+            .lines()
+            .enumerate()
+            .skip(start - 1)
+            .take((end + 1).saturating_sub(start).min(MAX_EXCERPT_LINES))
+            .map(|(i, line)| CodeLine {
+                no: i + 1,
+                html: colored.as_ref().and_then(|c| c.get(i).cloned()).unwrap_or_else(|| escape(line)),
+                added: added.contains(&(i + 1)),
+                mark: mark == Some(i + 1),
+            })
+            .collect();
+        if (end + 1).saturating_sub(start) > MAX_EXCERPT_LINES {
+            out.push(CodeLine { no: 0, html: "…".into(), added: false, mark: false });
+        }
+        out
+    }
 }
 
 fn line_html(regions: &[(Style, &str)], default_fg: Color) -> String {

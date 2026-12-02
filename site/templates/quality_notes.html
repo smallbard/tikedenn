@@ -1,20 +1,19 @@
-<!-- Commentaires de revue d'un élément des onglets de qualité : inclus
-     dans la page de diff et renvoyé seul après un ajout (htmx). -->
-<details class="qnotes"{% if qn_open %} open{% endif %}>
-  <summary>💬 {% if qn_notes.is_empty() %}Comment{% else %}{{ qn_notes.len() }}{% endif %}</summary>
-  <div class="qnotes-body">
-    {% for n in qn_notes %}
-    <div class="log-entry log-comment">
-      <div class="log-meta"><strong>{{ n.author }}</strong>{% if let Some(a) = n.agent %} <span class="agent">🤖 {{ a }}</span>{% endif %} · {{ n.created_at }} UTC</div>
-      <div class="log-body">{{ n.body }}</div>
-    </div>
-    {% endfor %}
-    <form method="post" action="/tasks/{{ qn_task }}/quality-notes"
-          hx-post="/tasks/{{ qn_task }}/quality-notes" hx-target="closest .qnotes" hx-swap="outerHTML">
-      <input type="hidden" name="anchor" value="{{ qn_anchor }}">
-      <input type="hidden" name="context" value="{{ qn_context }}">
-      <textarea name="body" rows="2" required placeholder="Review comment on this item (added to the task log, agents read it)"></textarea>
-      <button type="submit">Comment</button>
-    </form>
+<!-- Commentaires de revue d'un élément des onglets de qualité : inclus dans
+     la ligne dépliée du tableau, renvoyé seul après un ajout (htmx), avec le
+     compteur de la ligne mis à jour hors bande. -->
+<div class="qnotes" id="qn-{{ qn_id }}">
+  {% for n in qn_notes.iter() %}
+  <div class="log-entry log-comment">
+    <div class="log-meta"><strong>{{ n.author }}</strong>{% if let Some(a) = n.agent %} <span class="agent">🤖 {{ a }}</span>{% endif %} · {{ n.created_at }} UTC</div>
+    <div class="log-body">{{ n.body }}</div>
   </div>
-</details>
+  {% endfor %}
+  <form method="post" action="/tasks/{{ qn_task }}/quality-notes"
+        hx-post="/tasks/{{ qn_task }}/quality-notes" hx-target="closest .qnotes" hx-swap="outerHTML">
+    <input type="hidden" name="anchor" value="{{ qn_anchor }}">
+    <input type="hidden" name="context" value="{{ qn_context }}">
+    <textarea name="body" rows="2" required placeholder="Review comment on this code (added to the task log, agents read it)"></textarea>
+    <button type="submit">Comment</button>
+  </form>
+</div>
+{% if qn_oob %}<span class="qn-count" id="qn-count-{{ qn_id }}" hx-swap-oob="true">💬 {{ qn_notes.len() }}</span>{% endif %}

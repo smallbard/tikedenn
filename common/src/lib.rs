@@ -29,6 +29,15 @@ pub fn is_valid_project_agent(s: &str) -> bool {
     PROJECT_AGENTS.contains(&s)
 }
 
+/// Nom de publication d'un projet (argument de `publish <name>`) : vide (pas de
+/// publication) ou 1 à 64 caractères parmi lettres, chiffres, `-`, `_`, `.`,
+/// sans `-` initial (il serait pris pour une option de `publish`).
+pub fn is_valid_publish_name(s: &str) -> bool {
+    s.len() <= 64
+        && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// Transitions permises à un agent (un humain peut tout faire depuis l'UI) :
 /// prendre une tâche prête, la soumettre en revue ou l'abandonner, et —
 /// pour le déploiement — la terminer ou la renvoyer en revue en cas d'échec.
@@ -117,6 +126,16 @@ pub fn is_base_branch(branch: &str, default_branch: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_names() {
+        for ok in ["", "site", "my-site", "a_b.c", "x-"] {
+            assert!(is_valid_publish_name(ok), "{ok}");
+        }
+        for bad in ["-x", "--list", "--repo", "a b", "a/b", "é", &"a".repeat(65)] {
+            assert!(!is_valid_publish_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn repo_urls_are_normalized() {

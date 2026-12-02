@@ -271,10 +271,8 @@ impl ProjectForm {
             return Err("Invalid default branch name.");
         }
         let publish = self.publish_name.trim();
-        if publish.len() > 64
-            || !publish.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            return Err("Publish name: letters, digits, '-', '_' or '.' only.");
+        if !tikedenn_common::is_valid_publish_name(publish) {
+            return Err("Publish name: letters, digits, '-', '_' or '.' only, not starting with '-'.");
         }
         Ok((branch, publish, agent))
     }
@@ -445,6 +443,23 @@ mod tests {
             "file:///etc",
         ] {
             assert_eq!(fetch_url(bad), Err(SSH_URL_UNSUPPORTED), "{bad}");
+        }
+    }
+
+    #[test]
+    fn publish_name_validation() {
+        let form = |publish: &str| ProjectForm {
+            name: "P".into(),
+            git_repo: String::new(),
+            git_token: String::new(),
+            default_branch: String::new(),
+            publish_name: publish.into(),
+            agent: String::new(),
+        };
+        assert_eq!(form(" site ").extras().unwrap().1, "site");
+        assert_eq!(form("").extras().unwrap().1, "");
+        for bad in ["-x", " --list", "--repo", "a b"] {
+            assert!(form(bad).extras().is_err(), "{bad}");
         }
     }
 

@@ -84,10 +84,16 @@ pub fn is_safe_repo_url(url: &str) -> bool {
     }
 }
 
-/// URL http(s) (seules à pouvoir utiliser le token en basic auth).
+/// URL http(s) (lien cliquable, fetch anonyme).
 pub fn is_http_url(url: &str) -> bool {
     let l = url.trim().to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://")
+    l.starts_with("http://") || is_https_url(&l)
+}
+
+/// URL https : la seule sur laquelle le token de l'utilisateur est envoyé
+/// (basic auth) — jamais en clair sur http://.
+pub fn is_https_url(url: &str) -> bool {
+    url.trim().to_ascii_lowercase().starts_with("https://")
 }
 
 pub struct ProjectItemRow {
@@ -233,12 +239,27 @@ fn validate_project(name: &str, repo: &str, token: &str) -> Result<(), &'static 
     if !repo.is_empty() && !is_safe_repo_url(repo) {
         return Err("Git repo must start with http(s)://, ssh:// or git@.");
     }
+    if !repo.is_empty() && crate::repo_guard::repo_host(repo).is_none() {
+        return Err("Invalid git repo URL (no host).");
+    }
+    if !token.is_empty() && !repo.is_empty() && !is_https_url(repo) {
+        return Err("A git token can only be used with an https:// repository.");
+    }
     // Token : au plus 256 caractères ASCII imprimables (pas d'espace, pas de retour
     // à la ligne), sinon il serait ambigu en base / dans les en-têtes http.
     if !token.is_empty() && (token.len() > 256 || !token.chars().all(|c| c.is_ascii_graphic())) {
         return Err("Git token must be 1 to 256 printable ASCII characters.");
     }
     Ok(())
+}
+
+/// Refuse (SSRF) un dépôt dont l'hôte se résout vers une adresse interne
+/// (loopback, réseau privé, link-local…). Revérifié au fetch.
+async fn check_repo_target(repo: &str) -> Result<(), String> {
+    if repo.is_empty() {
+        return Ok(());
+    }
+    crate::repo_guard::check_repo_host(repo).await
 }
 
 /// Message d'erreur (UI) pour un échec d'écriture d'un projet, ou `Err` si
@@ -281,6 +302,9 @@ pub async fn create_project(
         Ok(e) => e,
         Err(msg) => return Ok(projects_error(msg)),
     };
+    if let Err(msg) = check_repo_target(repo).await {
+        return Ok(projects_error(&msg));
+    }
     let conn = state.conn()?;
     if let Err(e) = conn.execute(
         "INSERT INTO projects (name, git_repo, default_branch, publish_name, agent) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -305,6 +329,9 @@ pub async fn update_project(
         Ok(e) => e,
         Err(msg) => return Ok(projects_error(msg)),
     };
+    if let Err(msg) = check_repo_target(repo).await {
+        return Ok(projects_error(&msg));
+    }
     let conn = state.conn()?;
     match conn.execute(
         "UPDATE projects SET name = ?1, git_repo = ?2, default_branch = ?3, publish_name = ?4, agent = ?5
@@ -340,6 +367,8 @@ mod tests {
             assert!(!is_safe_repo_url(bad), "{bad}");
         }
         assert!(!is_http_url("git@github.com:a/b"));
+        assert!(is_https_url(" HTTPS://x/y"));
+        assert!(!is_https_url("http://x/y"));
     }
 
     #[test]
@@ -350,6 +379,11 @@ mod tests {
         assert!(validate_project(&"é".repeat(64), "", "").is_ok());
         assert!(validate_project(&"é".repeat(65), "", "").is_err());
         assert!(validate_project("P", "ftp://x", "").is_err());
+        assert!(validate_project("P", "https:///x", "").is_err());
+        // Token jamais envoyé hors https.
+        assert!(validate_project("P", "http://x/y", "").is_ok());
+        assert!(validate_project("P", "http://x/y", "ghp_abc").is_err());
+        assert!(validate_project("P", "git@x:a/b", "ghp_abc").is_err());
         assert!(validate_project("P", "", "a b").is_err());
         assert!(validate_project("P", "", &"a".repeat(257)).is_err());
     }

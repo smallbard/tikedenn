@@ -10,7 +10,7 @@ use crate::highlight;
 use crate::quality::{self, QualityReport};
 use crate::sast;
 use crate::board::{fetch_one_task, is_safe_branch, TaskRow};
-use crate::projects::{is_http_url, is_safe_repo_url};
+use crate::projects::{is_https_url, is_safe_repo_url};
 use crate::web::{render, AppResult};
 use crate::AppState;
 use askama::Template;
@@ -325,6 +325,9 @@ fn fetch_cache(
     token: &str,
     progress: Option<&Progress>,
 ) -> Result<Repository, String> {
+    // SSRF : l'hôte (après résolution DNS) ne doit pas être interne, même si
+    // l'URL a été saisie avant ce contrôle ou si le DNS a changé depuis.
+    crate::repo_guard::check_repo_host_blocking(repo_url)?;
     let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
     {
         let mut remote = repo
@@ -332,8 +335,11 @@ fn fetch_cache(
             .map_err(|e| format!("Could not open the remote: {e}"))?;
         let mut opts = FetchOptions::new();
         opts.prune(FetchPrune::On);
+        // Pas de redirection vers un autre hôte (qui échapperait au contrôle SSRF).
+        opts.follow_redirects(git2::RemoteRedirect::None);
         let mut cbs = RemoteCallbacks::new();
-        if is_http_url(repo_url) && !token.is_empty() {
+        // Token uniquement sur https : jamais en clair sur http://.
+        if is_https_url(repo_url) && !token.is_empty() {
             let tok = token.to_string();
             // N'importe quel pseudo fonctionne avec les tokens GitHub / GitLab / Gitea ;
             // le token sert de mot de passe (basic auth https).

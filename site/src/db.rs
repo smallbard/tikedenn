@@ -138,6 +138,50 @@ pub fn init_app_schema(conn: &Connection) -> anyhow::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 8 {
+        migrate_v8(conn)?;
+    }
+    Ok(())
+}
+
+/// v8 — sessions côté serveur :
+/// - `users.id` passe en AUTOINCREMENT : l'id d'un compte supprimé n'est
+///   jamais réattribué (un cookie, un token ou une ligne orpheline ne peut
+///   pas désigner un autre compte) ;
+/// - table `sessions` : le cookie de session porte un jeton aléatoire dont
+///   seul le SHA-256 est stocké, avec une date d'expiration ; supprimer la
+///   ligne révoque la session (déconnexion, nouveau mot de passe, compte
+///   supprimé par cascade).
+fn migrate_v8(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        r#"
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE users_new (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            username   TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            email      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            pass_hash  TEXT NOT NULL,
+            is_admin   INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO users_new (id, username, email, pass_hash, is_admin, created_at)
+            SELECT id, username, email, pass_hash, is_admin, created_at FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_new RENAME TO users;
+
+        CREATE TABLE sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_sessions_user ON sessions(user_id);
+        PRAGMA user_version = 8;
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+        "#,
+    )?;
     Ok(())
 }
 
@@ -400,7 +444,7 @@ mod tests {
         init_app_schema(&conn).unwrap();
         let ddl = table_sql(&conn, "projects").unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 7);
+        assert_eq!(version(&conn), 8);
         assert_eq!(table_sql(&conn, "projects").unwrap(), ddl);
         assert!(!has_column(&conn, "projects", "git_token").unwrap());
     }
@@ -427,7 +471,7 @@ mod tests {
         )
         .unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 7);
+        assert_eq!(version(&conn), 8);
         assert!(has_column(&conn, "users", "is_admin").unwrap());
         assert!(has_column(&conn, "tasks", "branch").unwrap());
         assert!(table_sql(&conn, "tasks").unwrap().contains("'review'"));
@@ -474,5 +518,53 @@ mod tests {
         conn.execute("DELETE FROM tasks WHERE id = 1", []).unwrap();
         let deps: i64 = conn.query_row("SELECT COUNT(*) FROM task_deps", [], |r| r.get(0)).unwrap();
         assert_eq!(deps, 0);
+    }
+
+    #[test]
+    fn v8_user_ids_are_never_reused_and_sessions_cascade() {
+        // Base en v7 : `users` sans AUTOINCREMENT, des tokens et des tâches.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        init_app_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE sessions;
+             PRAGMA foreign_keys = OFF;
+             CREATE TABLE users_old (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                 email TEXT NOT NULL UNIQUE COLLATE NOCASE, pass_hash TEXT NOT NULL,
+                 is_admin INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             DROP TABLE users;
+             ALTER TABLE users_old RENAME TO users;
+             DELETE FROM sqlite_sequence WHERE name = 'users';
+             PRAGMA foreign_keys = ON;
+             PRAGMA user_version = 7;
+             INSERT INTO users (username, email, pass_hash, is_admin) VALUES ('a', 'a@x', 'h', 1), ('b', 'b@x', 'h', 0);
+             INSERT INTO tasks (user_id, title) VALUES (2, 't');
+             INSERT INTO api_tokens (user_id, name, token_hash) VALUES (2, 'tok', 'x');",
+        )
+        .unwrap();
+        assert!(!table_sql(&conn, "users").unwrap().contains("AUTOINCREMENT"));
+        init_app_schema(&conn).unwrap();
+        assert_eq!(version(&conn), 8);
+        assert!(table_sql(&conn, "users").unwrap().contains("AUTOINCREMENT"));
+        let admin: bool = conn.query_row("SELECT is_admin FROM users WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert!(admin);
+        // Les clés étrangères pointent toujours vers la table reconstruite.
+        conn.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ('s', 2, '9999')", [])
+            .unwrap();
+        conn.execute("DELETE FROM users WHERE id = 2", []).unwrap();
+        let left: (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM api_tokens),
+                        (SELECT user_id FROM tasks)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(left, (0, 0, None));
+        let fk: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 0);
+        // L'id 2 (le plus grand, supprimé) n'est pas réattribué.
+        conn.execute("INSERT INTO users (username, email, pass_hash) VALUES ('c', 'c@x', 'h')", []).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 3);
     }
 }

@@ -255,18 +255,67 @@ pub fn fetch_log(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<LogEnt
 
 /// Change l'état d'une tâche. Un agent n'a droit qu'aux transitions de
 /// `agent_may_move` et ne peut pas toucher une tâche prise en charge par un
-/// autre, ni prendre une tâche `todo` pendant la suspension des agents ; un
-/// humain peut tout faire. Tout changement d'état libère la prise
-/// en charge, sauf quand un agent passe lui-même la tâche en cours. `note`
-/// (rapport, erreur…) est ajoutée au journal.
+/// autre, ni prendre une tâche `todo` pendant la suspension des agents ;
+/// pour faire sortir une tâche de `progress` ou de `deploy`, il doit en
+/// détenir la prise en charge (voir `agent_needs_claim`). Un humain peut
+/// tout faire. Tout changement d'état libère la prise en charge, sauf quand
+/// un agent passe lui-même la tâche en cours. `note` (rapport, erreur…) est
+/// ajoutée au journal. L'UPDATE répète l'état et la prise en charge
+/// observés : si la tâche a changé entre-temps, Conflict.
 pub fn move_task(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<&str>) -> WfResult {
-    transition(conn, actor, id, to, note, "")
+    transition(conn, actor, id, to, note, "", None)
+}
+
+/// Un agent ne fait sortir une tâche de `progress` (vers review ou todo) ou
+/// de `deploy` (vers done ou review) que s'il en détient la prise en charge
+/// (`claimed_by` = lui) : celle prise par `claim` / `claim_next`, ou en
+/// passant lui-même la tâche de todo à progress. Un bail expiré que
+/// personne n'a repris reste le sien (l'UPDATE vérifie que `claimed_by` n'a
+/// pas changé). Sans cela, n'importe quel token pourrait clore une tâche
+/// approuvée sans la déployer, ou soumettre une tâche passée en cours par
+/// un humain.
+fn agent_needs_claim(from: &str) -> bool {
+    matches!(from, "progress" | "deploy")
+}
+
+/// Condition SQL (UPDATE de `tasks`, sans alias) : pour un agent
+/// (`?{agent}` vrai), pas de prise en charge active par un autre que `?{me}`.
+fn agent_may_take_sql(agent: usize, me: usize) -> String {
+    format!(
+        "(NOT ?{agent} OR claimed_by = '' OR claimed_by = ?{me} OR claimed_until IS NULL
+          OR claimed_until < datetime('now'))"
+    )
+}
+
+/// Demande de modifications par un humain : la tâche, qui doit être encore
+/// en `review`, repart en `todo` avec le retour dans le journal.
+pub fn request_changes(conn: &Connection, actor: &Actor, id: i64, body: &str) -> WfResult {
+    if actor.is_agent() {
+        return Err(WfError::Forbidden("Only a human can request changes.".into()));
+    }
+    // Retour consigné avant le changement d'état (ordre du journal), annulé
+    // si la tâche n'est plus en revue.
+    let tx = conn.unchecked_transaction()?;
+    log(&tx, id, actor, "review", &format!("Changes requested: {body}"))?;
+    transition(&tx, actor, id, "todo", None, "", Some("review"))?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Approbation par un humain : la tâche passe en `deploy` en figeant le
 /// commit relu de sa branche (`sha`, None si la tâche n'a pas de branche),
 /// consigné dans le journal. Le worker ne déploiera que ce commit.
-pub fn approve(conn: &Connection, actor: &Actor, id: i64, sha: Option<&str>, comment: &str) -> WfResult {
+/// `expect` : état de la tâche vu par l'humain (`review` pour la revue,
+/// l'état d'origine pour un déplacement manuel) ; Conflict si elle a changé
+/// entre-temps (ex. renvoyée en todo par un autre humain).
+pub fn approve(
+    conn: &Connection,
+    actor: &Actor,
+    id: i64,
+    sha: Option<&str>,
+    comment: &str,
+    expect: &str,
+) -> WfResult {
     if actor.is_agent() {
         return Err(WfError::Forbidden("Only a human can approve a task.".into()));
     }
@@ -277,7 +326,7 @@ pub fn approve(conn: &Connection, actor: &Actor, id: i64, sha: Option<&str>, com
     if !sha.is_empty() && !is_full_sha(sha) {
         return Err(WfError::Invalid(format!("Invalid commit '{sha}'.")));
     }
-    transition(conn, actor, id, "deploy", None, sha)?;
+    transition(conn, actor, id, "deploy", None, sha, Some(expect))?;
     let what = if sha.is_empty() { "Approved (no branch)".to_string() } else { format!("Approved commit `{sha}`") };
     let comment = comment.trim();
     let text = if comment.is_empty() { what } else { format!("{what}: {comment}") };
@@ -293,12 +342,24 @@ pub fn is_full_sha(s: &str) -> bool {
 /// Changement d'état. `approved_sha` est le commit figé de la tâche dans son
 /// nouvel état : seule l'approbation en fournit un, tout autre changement
 /// d'état l'efface (un commit approuvé n'a de sens qu'en `deploy`).
-fn transition(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<&str>, approved_sha: &str) -> WfResult {
+/// `expect` : état de départ exigé (Conflict sinon).
+fn transition(
+    conn: &Connection,
+    actor: &Actor,
+    id: i64,
+    to: &str,
+    note: Option<&str>,
+    approved_sha: &str,
+    expect: Option<&str>,
+) -> WfResult {
     if !is_valid_status(to) {
         return Err(WfError::Invalid(format!("Unknown task state '{to}'.")));
     }
     let st = task_state(conn, id)?;
     check_agent_allowed(actor, &st)?;
+    if let Some(expect) = expect.filter(|e| *e != st.status) {
+        return Err(WfError::Conflict(format!("The task is no longer in {expect} (it is in {}).", st.status)));
+    }
     let me = actor.claimer();
     if actor.is_agent() {
         if st.status != to && !agent_may_move(&st.status, to) {
@@ -310,6 +371,12 @@ fn transition(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<
         if st.claim_active && st.claimed_by != me {
             return Err(WfError::Conflict(format!("The task is claimed by {}.", st.claimed_by)));
         }
+        if st.status != to && agent_needs_claim(&st.status) && st.claimed_by != me {
+            return Err(WfError::Conflict(format!(
+                "An agent must hold the task's claim to move it from {} to {to}; claim it first.",
+                st.status
+            )));
+        }
         if to == "progress" && !st.blocked_by.is_empty() {
             return Err(WfError::Conflict(blocked_message(&st.blocked_by)));
         }
@@ -320,22 +387,7 @@ fn transition(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<
         }
     }
     if st.status != to {
-        let (claimed_by, ttl) = if actor.is_agent() && to == "progress" {
-            (me.as_str(), Some(DEFAULT_CLAIM_MINUTES))
-        } else {
-            ("", None)
-        };
-        let changed = conn.execute(
-            "UPDATE tasks SET status = ?1, claimed_by = ?2,
-                    claimed_until = CASE WHEN ?3 IS NULL THEN NULL
-                                         ELSE datetime('now', '+' || ?3 || ' minutes') END,
-                    approved_sha = ?6, updated_at = datetime('now')
-             WHERE id = ?4 AND status = ?5",
-            rusqlite::params![to, claimed_by, ttl, id, st.status, approved_sha],
-        )?;
-        if changed == 0 {
-            return Err(WfError::Conflict("The task changed meanwhile; retry.".into()));
-        }
+        set_status_if_unchanged(conn, actor, id, &st, to, approved_sha)?;
         log(conn, id, actor, "move", &format!("{} → {to}", st.status))?;
     }
     if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -343,6 +395,58 @@ fn transition(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<
     }
     if st.status != to {
         notify_move(id, &st.title, &st.status, to, actor, note);
+    }
+    Ok(())
+}
+
+/// Changement d'état conditionné à l'état et à la prise en charge observés
+/// (`st`) : un humain ou un agent qui a agi entre-temps (autre état,
+/// nouvelle prise en charge) le fait échouer (Conflict). Pour un agent, la
+/// prise en charge observée n'est pas non plus devenue active pour un autre.
+fn set_status_if_unchanged(
+    conn: &Connection,
+    actor: &Actor,
+    id: i64,
+    st: &TaskState,
+    to: &str,
+    approved_sha: &str,
+) -> WfResult {
+    let me = actor.claimer();
+    let (claimed_by, ttl) = if actor.is_agent() && to == "progress" {
+        (me.as_str(), Some(DEFAULT_CLAIM_MINUTES))
+    } else {
+        ("", None)
+    };
+    let changed = conn.execute(
+        &format!(
+            "UPDATE tasks SET status = ?1, claimed_by = ?2,
+                    claimed_until = CASE WHEN ?3 IS NULL THEN NULL
+                                         ELSE datetime('now', '+' || ?3 || ' minutes') END,
+                    approved_sha = ?6, updated_at = datetime('now')
+             WHERE id = ?4 AND status = ?5 AND claimed_by = ?7 AND {}",
+            agent_may_take_sql(8, 9)
+        ),
+        rusqlite::params![to, claimed_by, ttl, id, st.status, approved_sha, st.claimed_by, actor.is_agent(), me],
+    )?;
+    if changed == 0 {
+        return Err(WfError::Conflict("The task changed meanwhile; retry.".into()));
+    }
+    Ok(())
+}
+
+/// Libération conditionnée à l'état et à la prise en charge observés (`st`),
+/// comme `set_status_if_unchanged`.
+fn clear_claim_if_unchanged(conn: &Connection, actor: &Actor, id: i64, st: &TaskState) -> WfResult {
+    let changed = conn.execute(
+        &format!(
+            "UPDATE tasks SET claimed_by = '', claimed_until = NULL
+             WHERE id = ?1 AND status = ?2 AND claimed_by = ?3 AND {}",
+            agent_may_take_sql(4, 5)
+        ),
+        rusqlite::params![id, st.status, st.claimed_by, actor.is_agent(), actor.claimer()],
+    )?;
+    if changed == 0 {
+        return Err(WfError::Conflict("The task changed meanwhile; retry.".into()));
     }
     Ok(())
 }
@@ -422,18 +526,18 @@ pub fn claim(conn: &Connection, actor: &Actor, id: i64, ttl: Option<i64>, expect
 
 /// Libère une tâche : par son détenteur, ou par un humain. Avec `to`, la
 /// tâche change aussi d'état (ex. rendue en `todo`).
+/// Comme pour `move_task`, l'UPDATE répète l'état et la prise en charge
+/// observés (Conflict si un autre a pris la tâche entre-temps).
 pub fn release(conn: &Connection, actor: &Actor, id: i64, to: Option<&str>, note: Option<&str>) -> WfResult {
     let st = task_state(conn, id)?;
-    if actor.is_agent() && st.claim_active && st.claimed_by != actor.claimer() {
+    let me = actor.claimer();
+    if actor.is_agent() && st.claim_active && st.claimed_by != me {
         return Err(WfError::Conflict(format!("The task is claimed by {}.", st.claimed_by)));
     }
     if let Some(to) = to.filter(|t| *t != st.status) {
         return move_task(conn, actor, id, to, note);
     }
-    conn.execute(
-        "UPDATE tasks SET claimed_by = '', claimed_until = NULL WHERE id = ?1",
-        [id],
-    )?;
+    clear_claim_if_unchanged(conn, actor, id, &st)?;
     if !st.claimed_by.is_empty() {
         log(conn, id, actor, "claim", &format!("Released (was claimed by {})", st.claimed_by))?;
     }
@@ -646,15 +750,15 @@ mod tests {
         conn.execute("UPDATE tasks SET status = 'review', branch = 'task/x' WHERE id = 2", []).unwrap();
         let h = Actor::Human(user());
         // Un agent n'approuve pas ; un SHA abrégé ou invalide est refusé.
-        assert!(matches!(approve(&conn, &agent("claude"), 2, Some(sha), ""), Err(WfError::Forbidden(_))));
-        assert!(matches!(approve(&conn, &h, 2, Some("0123456"), ""), Err(WfError::Invalid(_))));
+        assert!(matches!(approve(&conn, &agent("claude"), 2, Some(sha), "", "review"), Err(WfError::Forbidden(_))));
+        assert!(matches!(approve(&conn, &h, 2, Some("0123456"), "", "review"), Err(WfError::Invalid(_))));
         assert_eq!(status(&conn, 2), "review");
-        approve(&conn, &h, 2, Some(sha), "LGTM").unwrap();
+        approve(&conn, &h, 2, Some(sha), "LGTM", "review").unwrap();
         assert_eq!((status(&conn, 2), approved(&conn)), ("deploy".to_string(), sha.to_string()));
         // Le SHA figure dans l'entrée de journal de l'approbation.
         let last = fetch_log(&conn, 2).unwrap().pop().unwrap();
         assert_eq!((last.kind.as_str(), last.body), ("review", format!("Approved commit `{sha}`: LGTM")));
-        assert!(matches!(approve(&conn, &h, 2, Some(sha), ""), Err(WfError::Conflict(_))));
+        assert!(matches!(approve(&conn, &h, 2, Some(sha), "", "review"), Err(WfError::Conflict(_))));
         // Le worker prend la tâche (bail) sans toucher au commit figé.
         claim(&conn, &agent("deployer"), 2, None, Some("deploy")).unwrap();
         assert_eq!(approved(&conn), sha);
@@ -662,7 +766,7 @@ mod tests {
         move_task(&conn, &agent("deployer"), 2, "review", Some("Deploy failed")).unwrap();
         assert_eq!(approved(&conn), "");
         // Approbation sans branche (rien à merger), ou déplacement manuel en deploy.
-        approve(&conn, &h, 1, None, "").unwrap();
+        approve(&conn, &h, 1, None, "", "todo").unwrap();
         assert_eq!(fetch_log(&conn, 1).unwrap().pop().unwrap().body, "Approved (no branch)");
     }
 
@@ -691,5 +795,99 @@ mod tests {
         conn.execute("UPDATE tasks SET project_id = 2 WHERE id = 2", []).unwrap();
         assert!(matches!(check_agent_may_edit(&conn, &a, 2, Some(1)), Err(WfError::Forbidden(_))));
         assert!(matches!(check_agent_may_edit(&conn, &a, 2, None), Err(WfError::Forbidden(_))));
+    }
+
+    fn claimed_by(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT claimed_by FROM tasks WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn agents_need_the_claim_to_leave_progress_or_deploy() {
+        let conn = setup();
+        let (a, b) = (agent("claude"), agent("pi"));
+        let h = Actor::Human(user());
+        // Tâche passée en cours par un humain : aucun agent ne la soumet ni ne la rend.
+        move_task(&conn, &h, 1, "progress", None).unwrap();
+        for to in ["review", "todo"] {
+            assert!(matches!(move_task(&conn, &a, 1, to, None), Err(WfError::Conflict(_))), "{to}");
+            assert!(matches!(release(&conn, &a, 1, Some(to), None), Err(WfError::Conflict(_))), "{to}");
+        }
+        assert_eq!(status(&conn, 1), "progress");
+        // Après l'avoir prise (bail), si.
+        claim(&conn, &a, 1, None, None).unwrap();
+        assert!(matches!(move_task(&conn, &b, 1, "review", None), Err(WfError::Conflict(_))));
+        move_task(&conn, &a, 1, "review", None).unwrap();
+        // Bail expiré que personne n'a repris : toujours le sien.
+        claim(&conn, &a, 2, None, None).unwrap();
+        conn.execute("UPDATE tasks SET claimed_until = datetime('now', '-1 minute') WHERE id = 2", []).unwrap();
+        assert!(matches!(move_task(&conn, &b, 2, "review", None), Err(WfError::Conflict(_))));
+        release(&conn, &a, 2, Some("todo"), None).unwrap();
+        assert_eq!(status(&conn, 2), "todo");
+        // Tâche approuvée non prise : ni close sans déploiement, ni renvoyée en revue.
+        conn.execute("UPDATE tasks SET status = 'deploy', claimed_by = '', claimed_until = NULL WHERE id = 2", [])
+            .unwrap();
+        for to in ["done", "review"] {
+            assert!(matches!(move_task(&conn, &a, 2, to, None), Err(WfError::Conflict(_))), "{to}");
+        }
+        assert_eq!(status(&conn, 2), "deploy");
+        claim(&conn, &a, 2, None, Some("deploy")).unwrap();
+        move_task(&conn, &a, 2, "done", Some("Deployed")).unwrap();
+        assert_eq!(status(&conn, 2), "done");
+    }
+
+    #[test]
+    fn moves_and_releases_fail_when_the_claim_changed_meanwhile() {
+        let conn = setup();
+        let (a, b) = (agent("claude"), agent("pi"));
+        let h = Actor::Human(user());
+        // Un humain libère la tâche d'un agent disparu…
+        claim(&conn, &a, 1, None, None).unwrap();
+        conn.execute("UPDATE tasks SET claimed_until = datetime('now', '-1 minute') WHERE id = 1", []).unwrap();
+        // … mais un autre agent la reprend avant l'UPDATE (simulé : l'état
+        // observé par `release` est celui d'avant la reprise).
+        let st = task_state(&conn, 1).unwrap();
+        claim(&conn, &b, 1, None, None).unwrap();
+        assert!(matches!(clear_claim_if_unchanged(&conn, &h, 1, &st), Err(WfError::Conflict(_))));
+        assert_eq!(claimed_by(&conn, 1), "olivier/pi");
+        // L'agent dont le bail a expiré ne libère pas la tâche reprise par un autre.
+        assert!(matches!(release(&conn, &a, 1, None, None), Err(WfError::Conflict(_))));
+        assert_eq!(claimed_by(&conn, 1), "olivier/pi");
+        // Libération par son détenteur, puis par un humain (sans prise en charge).
+        release(&conn, &b, 1, None, None).unwrap();
+        assert_eq!(claimed_by(&conn, 1), "");
+        release(&conn, &h, 1, None, None).unwrap();
+        // Changement d'état sur un état observé périmé : humain qui passe en
+        // cours une tâche qu'un agent vient de prendre, ou agent dont un autre
+        // a repris le bail expiré.
+        let st = task_state(&conn, 2).unwrap();
+        claim(&conn, &a, 2, None, None).unwrap();
+        assert!(matches!(set_status_if_unchanged(&conn, &h, 2, &st, "progress", ""), Err(WfError::Conflict(_))));
+        conn.execute("UPDATE tasks SET claimed_until = datetime('now', '-1 minute') WHERE id = 2", []).unwrap();
+        let st = task_state(&conn, 2).unwrap();
+        claim(&conn, &b, 2, None, None).unwrap();
+        assert!(matches!(set_status_if_unchanged(&conn, &a, 2, &st, "review", ""), Err(WfError::Conflict(_))));
+        assert_eq!(status(&conn, 2), "progress");
+    }
+
+    #[test]
+    fn review_decisions_need_the_task_still_in_review() {
+        let conn = setup();
+        let h = Actor::Human(user());
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id IN (1, 2)", []).unwrap();
+        // Un autre humain a renvoyé la tâche en todo entre-temps : ni
+        // approbation (todo → deploy) ni demande de modifications.
+        move_task(&conn, &h, 2, "todo", None).unwrap();
+        assert!(matches!(approve(&conn, &h, 2, None, "", "review"), Err(WfError::Conflict(_))));
+        let before = fetch_log(&conn, 2).unwrap().len();
+        assert!(matches!(request_changes(&conn, &h, 2, "fix it"), Err(WfError::Conflict(_))));
+        assert_eq!(status(&conn, 2), "todo");
+        assert_eq!(fetch_log(&conn, 2).unwrap().len(), before, "feedback rolled back");
+        // Un agent ne décide pas de la revue.
+        assert!(matches!(request_changes(&conn, &agent("claude"), 1, "x"), Err(WfError::Forbidden(_))));
+        request_changes(&conn, &h, 1, "fix it").unwrap();
+        assert_eq!(status(&conn, 1), "todo");
+        let kinds: Vec<(String, String)> =
+            fetch_log(&conn, 1).unwrap().into_iter().map(|l| (l.kind, l.body)).collect();
+        assert_eq!(kinds, [("review".into(), "Changes requested: fix it".into()), ("move".into(), "review → todo".into())]);
     }
 }

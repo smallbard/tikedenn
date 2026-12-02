@@ -34,6 +34,14 @@ these transitions are reserved for humans (enforced by the server). An agent
 can only edit a task (fields, branch, project) in todo, progress or review,
 and cannot move a task to or from a project reserved for humans
 (`agent: none`). Changing the branch of a task drops its approved commit.
+To take a task out of progress (→ review or todo) or out of deploy (→ done or
+review), an agent must hold its claim (`tkd claim`, or the claim it got by
+moving the task from todo to progress): a task a human moved to progress, or
+an approved task nobody claimed, cannot be submitted or closed by any token.
+State changes and releases are conditional on the state and claim the server
+just read: if another human or agent acted in between (e.g. sent the task
+back to todo, or claimed it), the request fails with a conflict (HTTP 409);
+approving and requesting changes likewise only act on a task still in review.
 
 ## Repository layout
 

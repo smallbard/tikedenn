@@ -76,13 +76,15 @@ pub struct ApproveForm {
 /// commit de sa branche sur le dépôt distant : le worker ne déploiera que
 /// lui. `seen` : commit relu (page du diff) — refus si la branche a bougé
 /// depuis. Sert à l'approbation de la revue comme aux déplacements manuels
-/// vers « To deploy ».
+/// vers « To deploy ». `expect` : état de la tâche vu par l'humain (refus
+/// si elle a changé d'état entre-temps).
 pub async fn approve_task(
     state: &AppState,
     user: &CurrentUser,
     id: i64,
     seen: &str,
     comment: &str,
+    expect: &str,
 ) -> Result<Result<(), WfError>, AppError> {
     // Connexion rendue au pool avant le fetch (qui peut durer).
     let task = fetch_one_task(&*state.conn()?, user.id, id)?;
@@ -99,7 +101,7 @@ pub async fn approve_task(
         ))));
     }
     let conn = state.conn()?;
-    Ok(workflow::approve(&conn, &Actor::Human(user.clone()), id, sha.as_deref(), comment))
+    Ok(workflow::approve(&conn, &Actor::Human(user.clone()), id, sha.as_deref(), comment, expect))
 }
 
 /// Commit actuel de la branche de la tâche sur le dépôt distant (None si la
@@ -139,14 +141,15 @@ pub async fn approve(
     if too_long(body) {
         return Ok(redirect_edit(id, f.filter, Some("The comment is too long.")));
     }
-    if let Err(e) = approve_task(&state, &user, id, &f.sha, body).await? {
+    if let Err(e) = approve_task(&state, &user, id, &f.sha, body, "review").await? {
         return wf_redirect(id, f.filter, e);
     }
     Ok(redirect_edit(id, f.filter, None))
 }
 
 /// Demande des modifications : commentaire obligatoire, la tâche repart en
-/// `todo` (un agent la reprendra, avec ce retour dans le journal).
+/// `todo` (un agent la reprendra, avec ce retour dans le journal), si elle
+/// est encore en revue.
 pub async fn request_changes(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -161,9 +164,7 @@ pub async fn request_changes(
     if body.is_empty() || too_long(body) {
         return Ok(redirect_edit(id, f.filter, Some("Explain which changes are needed.")));
     }
-    let actor = Actor::Human(user);
-    workflow::log(&conn, id, &actor, "review", &format!("Changes requested: {body}"))?;
-    if let Err(e) = workflow::move_task(&conn, &actor, id, "todo", None) {
+    if let Err(e) = workflow::request_changes(&conn, &Actor::Human(user), id, body) {
         return wf_redirect(id, f.filter, e);
     }
     Ok(redirect_edit(id, f.filter, None))

@@ -827,9 +827,9 @@ async fn move_as_human(state: &AppState, user: &CurrentUser, id: i64, to: &str) 
     let conn = state.conn()?;
     let from: Option<String> =
         conn.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0)).optional()?;
-    if to == "deploy" && from.as_deref().is_some_and(|s| s != "deploy") {
+    if let Some(from) = from.filter(|s| to == "deploy" && s != "deploy") {
         drop(conn);
-        return crate::review::approve_task(state, user, id, "", "").await;
+        return crate::review::approve_task(state, user, id, "", "", &from).await;
     }
     Ok(workflow::move_task(&conn, &Actor::Human(user.clone()), id, to, None))
 }

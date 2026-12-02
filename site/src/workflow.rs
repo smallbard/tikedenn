@@ -295,11 +295,10 @@ pub fn request_changes(conn: &Connection, actor: &Actor, id: i64, body: &str) ->
     }
     // Retour consigné avant le changement d'état (ordre du journal), annulé
     // si la tâche n'est plus en revue.
-    let tx = conn.unchecked_transaction()?;
-    log(&tx, id, actor, "review", &format!("Changes requested: {body}"))?;
-    transition(&tx, actor, id, "todo", None, "", Some("review"))?;
-    tx.commit()?;
-    Ok(())
+    crate::db::atomic(conn, |tx| {
+        log(tx, id, actor, "review", &format!("Changes requested: {body}"))?;
+        transition(tx, actor, id, "todo", None, "", Some("review"))
+    })
 }
 
 /// Approbation par un humain : la tâche passe en `deploy` en figeant le
@@ -319,6 +318,11 @@ pub fn approve(
     if actor.is_agent() {
         return Err(WfError::Forbidden("Only a human can approve a task.".into()));
     }
+    // Changement d'état et entrée « Approved » du journal : tout ou rien.
+    crate::db::atomic(conn, |conn| approve_tx(conn, actor, id, sha, comment, expect))
+}
+
+fn approve_tx(conn: &Connection, actor: &Actor, id: i64, sha: Option<&str>, comment: &str, expect: &str) -> WfResult {
     if task_state(conn, id)?.status == "deploy" {
         return Err(WfError::Conflict("The task is already approved.".into()));
     }
@@ -342,7 +346,8 @@ pub fn is_full_sha(s: &str) -> bool {
 /// Changement d'état. `approved_sha` est le commit figé de la tâche dans son
 /// nouvel état : seule l'approbation en fournit un, tout autre changement
 /// d'état l'efface (un commit approuvé n'a de sens qu'en `deploy`).
-/// `expect` : état de départ exigé (Conflict sinon).
+/// `expect` : état de départ exigé (Conflict sinon). Changement d'état et
+/// journal en une transaction ; la notification part après.
 fn transition(
     conn: &Connection,
     actor: &Actor,
@@ -352,6 +357,24 @@ fn transition(
     approved_sha: &str,
     expect: Option<&str>,
 ) -> WfResult {
+    let st = crate::db::atomic(conn, |conn| transition_tx(conn, actor, id, to, note, approved_sha, expect))?;
+    if st.status != to {
+        notify_move(id, &st.title, &st.status, to, actor, note);
+    }
+    Ok(())
+}
+
+/// Corps de `transition` (dans sa transaction) : renvoie l'état observé
+/// avant le changement.
+fn transition_tx(
+    conn: &Connection,
+    actor: &Actor,
+    id: i64,
+    to: &str,
+    note: Option<&str>,
+    approved_sha: &str,
+    expect: Option<&str>,
+) -> WfResult<TaskState> {
     if !is_valid_status(to) {
         return Err(WfError::Invalid(format!("Unknown task state '{to}'.")));
     }
@@ -393,10 +416,7 @@ fn transition(
     if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
         log(conn, id, actor, if actor.is_agent() { "report" } else { "comment" }, note)?;
     }
-    if st.status != to {
-        notify_move(id, &st.title, &st.status, to, actor, note);
-    }
-    Ok(())
+    Ok(st)
 }
 
 /// Changement d'état conditionné à l'état et à la prise en charge observés
@@ -475,8 +495,13 @@ fn clamp_ttl(ttl: Option<i64>) -> i64 {
 /// Prend en charge une tâche (ou renouvelle le bail si on la détient déjà).
 /// Une tâche `todo` passe en `progress` ; `progress` (bail expiré d'un agent
 /// disparu) et `deploy` restent dans leur état. Renvoie vrai si la tâche
-/// vient d'être prise (faux pour un simple renouvellement).
+/// vient d'être prise (faux pour un simple renouvellement). Prise en
+/// charge et journal en une transaction.
 pub fn claim(conn: &Connection, actor: &Actor, id: i64, ttl: Option<i64>, expect: Option<&str>) -> WfResult<bool> {
+    crate::db::atomic(conn, |conn| claim_tx(conn, actor, id, ttl, expect))
+}
+
+fn claim_tx(conn: &Connection, actor: &Actor, id: i64, ttl: Option<i64>, expect: Option<&str>) -> WfResult<bool> {
     let st = task_state(conn, id)?;
     check_agent_allowed(actor, &st)?;
     if let Some(expect) = expect.filter(|e| *e != st.status) {
@@ -527,8 +552,13 @@ pub fn claim(conn: &Connection, actor: &Actor, id: i64, ttl: Option<i64>, expect
 /// Libère une tâche : par son détenteur, ou par un humain. Avec `to`, la
 /// tâche change aussi d'état (ex. rendue en `todo`).
 /// Comme pour `move_task`, l'UPDATE répète l'état et la prise en charge
-/// observés (Conflict si un autre a pris la tâche entre-temps).
+/// observés (Conflict si un autre a pris la tâche entre-temps). Libération
+/// et journal en une transaction.
 pub fn release(conn: &Connection, actor: &Actor, id: i64, to: Option<&str>, note: Option<&str>) -> WfResult {
+    crate::db::atomic(conn, |conn| release_tx(conn, actor, id, to, note))
+}
+
+fn release_tx(conn: &Connection, actor: &Actor, id: i64, to: Option<&str>, note: Option<&str>) -> WfResult {
     let st = task_state(conn, id)?;
     let me = actor.claimer();
     if actor.is_agent() && st.claim_active && st.claimed_by != me {

@@ -109,6 +109,33 @@ pub fn current_branch(dir: &Path) -> Option<String> {
     git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()
 }
 
+/// État du travail d'une tâche : pointe locale (HEAD), pointe distante
+/// connue de `branch` et changements non commités. Comparé avant / après un
+/// agent pour savoir s'il a produit quelque chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkState {
+    head: Option<String>,
+    remote: Option<String>,
+    status: String,
+    /// Empreinte de `git diff HEAD` (le diff peut être gros).
+    diff: u64,
+}
+
+pub fn work_state(dir: &Path, branch: &str) -> WorkState {
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    WorkState {
+        head: git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok(),
+        remote: git(dir, &["rev-parse", "--verify", "--quiet", &remote_ref]).ok(),
+        status: git(dir, &["status", "--porcelain", "--untracked-files=all"]).unwrap_or_default(),
+        diff: {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            git(dir, &["diff", "HEAD"]).unwrap_or_default().hash(&mut h);
+            h.finish()
+        },
+    }
+}
+
 pub fn is_clean(dir: &Path) -> bool {
     git(dir, &["status", "--porcelain"]).map(|s| s.is_empty()).unwrap_or(false)
 }

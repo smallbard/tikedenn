@@ -200,8 +200,10 @@ Machine hygiene (other agents share this machine and its disk):
 }
 
 /// Prépare le worktree de la tâche (réutilisé s'il existe : reprise après
-/// une demande de modifications).
-pub(crate) fn prepare_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
+/// une demande de modifications). Renvoie, le cas échéant, la note à
+/// transmettre (sur le tableau et à l'agent) sur la sauvegarde de l'état
+/// local remplacé par `origin/<branch>`.
+pub(crate) fn prepare_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<Option<String>> {
     // `worktree add -B` réinitialiserait de force la base locale.
     if is_base_branch(branch, base) {
         bail!("Refusing to prepare a worktree on the base branch `{base}`.");
@@ -209,9 +211,9 @@ pub(crate) fn prepare_worktree(repo: &Path, wt: &Path, branch: &str, base: &str)
     if wt.join(".git").exists() {
         // Mise à jour avec ce qui a pu être poussé entre-temps.
         if remote_branch_exists(repo, branch) {
-            let _ = git(wt, &["merge", "--ff-only", &format!("origin/{branch}")]);
+            return sync_worktree(wt, branch);
         }
-        return Ok(());
+        return Ok(None);
     }
     if let Some(parent) = wt.parent() {
         std::fs::create_dir_all(parent)?;
@@ -224,7 +226,56 @@ pub(crate) fn prepare_worktree(repo: &Path, wt: &Path, branch: &str, base: &str)
         format!("origin/{base}")
     };
     git(repo, &["worktree", "add", "-B", branch, &wt_str, &start])?;
-    Ok(())
+    Ok(None)
+}
+
+/// Met le worktree existant à jour avec `origin/<branch>`. Si l'avance
+/// rapide est impossible (branche réécrite sur le remote, par exemple
+/// rebasée au déploiement, ou changements locaux en conflit), l'état local
+/// complet (commits et changements non commités) est sauvegardé sur une
+/// branche locale `tikedenn-backup/…`, puis le worktree est remis sur
+/// `origin/<branch>` : sans quoi l'agent travaillerait sur un historique
+/// périmé et son push serait refusé. Toute étape qui échoue est une erreur.
+fn sync_worktree(wt: &Path, branch: &str) -> Result<Option<String>> {
+    let remote = format!("origin/{branch}");
+    if git(wt, &["merge", "--ff-only", &remote]).is_ok() {
+        return Ok(None);
+    }
+    let fail = |e: anyhow::Error| {
+        e.context(format!(
+            "The worktree {} has diverged from `{remote}` and could not be reset onto it; fix it by hand.",
+            wt.display()
+        ))
+    };
+    if git::current_branch(wt).as_deref() != Some(branch) {
+        return Err(fail(anyhow::anyhow!("the worktree is not on branch `{branch}`")));
+    }
+    // Opération interrompue (merge, rebase) : abandonnée, l'état de départ
+    // est sauvegardé ci-dessous.
+    let _ = git(wt, &["merge", "--abort"]);
+    let _ = git(wt, &["rebase", "--abort"]);
+    let dirty = !git::is_clean(wt);
+    if dirty {
+        git(wt, &["add", "-A"]).map_err(fail)?;
+        git(
+            wt,
+            &["-c", "user.name=tkd worker", "-c", "user.email=tkd-worker@localhost", "commit", "-q", "--no-verify", "-m",
+              "tkd worker: uncommitted changes saved before resetting onto the remote branch"],
+        )
+        .map_err(fail)?;
+    }
+    let head = git(wt, &["rev-parse", "--short", "HEAD"]).map_err(fail)?;
+    let backup = format!("tikedenn-backup/{branch}-{}", timestamp());
+    git(wt, &["branch", &backup, "HEAD"]).map_err(fail)?;
+    git(wt, &["reset", "-q", "--hard", &remote]).map_err(fail)?;
+    let new_head = git(wt, &["rev-parse", "--short", "HEAD"]).map_err(fail)?;
+    let what = if dirty { "local commits and uncommitted changes" } else { "local commits" };
+    Ok(Some(format!(
+        "The worktree could not be fast-forwarded to `{remote}` (the remote branch was rewritten, e.g. rebased): \
+         it was reset onto `{remote}` ({new_head}). The previous local state ({what}, {head}) is saved on the local \
+         branch `{backup}` of {}.",
+        wt.display()
+    )))
 }
 
 pub(crate) enum Outcome {
@@ -364,7 +415,10 @@ pub(crate) fn run_agent(
         .with_context(|| format!("Could not start {}", cmd[0]))?;
     // Sortie mise en forme au fil de l'eau (suivre avec `tkd logs <id> -f`).
     let started = Instant::now();
-    let stdout = child.stdout.take().context("No agent output")?;
+    let Some(stdout) = child.stdout.take() else {
+        stop_child(&mut child);
+        bail!("No agent output");
+    };
     let (pumped_tx, pumped) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = pumped_tx.send(agent_log::pump(stdout, log, started));
@@ -375,8 +429,15 @@ pub(crate) fn run_agent(
     let (start, mut last_renew, mut renewing) = (Instant::now(), Instant::now(), true);
     let mut last_check = Instant::now();
     let outcome = loop {
-        if let Some(status) = child.try_wait()? {
-            break Outcome::Exited(status);
+        // Plus d'erreur une fois l'agent lancé : une erreur du worker
+        // signifie « agent jamais lancé » (`run_task`).
+        match child.try_wait() {
+            Ok(Some(status)) => break Outcome::Exited(status),
+            Ok(None) => {}
+            Err(e) => {
+                stop_child(&mut child);
+                break Outcome::Stopped(format!("the worker could not watch the agent ({e})"));
+            }
         }
         if ctx.stopping() {
             stop_child(&mut child);
@@ -460,25 +521,63 @@ pub(crate) fn run_agent(
     Ok((outcome, log_path, limit))
 }
 
+/// Étape où le traitement d'une tâche a échoué : la suite donnée sur le
+/// tableau en dépend (`spawn_task`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Avant le lancement de l'agent (fetch, branche, worktree, annonce…) :
+    /// rien n'a été produit, la tâche retourne en todo.
+    Setup,
+    /// La tâche elle-même empêche de la traiter (branche = base) : un humain
+    /// doit la corriger, elle passe en revue avec l'explication.
+    Invalid,
+    /// Après le lancement de l'agent : passage en revue (filet de sécurité),
+    /// sauf si la tâche n'est plus en cours à nous (déjà soumise…).
+    Run,
+}
+
+#[derive(Debug)]
+struct RunError {
+    phase: Phase,
+    error: anyhow::Error,
+}
+
+impl RunError {
+    fn setup(error: anyhow::Error) -> RunError {
+        RunError { phase: Phase::Setup, error }
+    }
+    fn invalid(error: anyhow::Error) -> RunError {
+        RunError { phase: Phase::Invalid, error }
+    }
+    fn run(error: anyhow::Error) -> RunError {
+        RunError { phase: Phase::Run, error }
+    }
+}
+
 /// Traite une tâche prise en charge : worktree, agent, filet de sécurité
 /// (push des commits restants, passage en revue si l'agent n'a pas soumis).
-fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: PathBuf, resumed: bool) -> Result<()> {
+/// L'erreur indique l'étape de l'échec.
+fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: PathBuf, resumed: bool) -> Result<(), RunError> {
     let id = task.summary.id;
     let _marker = RunningMarker::create(&ctx.cfg, id);
-    git::fetch(&repo)?;
-    let base = base_branch(&repo, &project)?;
+    git::fetch(&repo).map_err(RunError::setup)?;
+    let base = base_branch(&repo, &project).map_err(RunError::setup)?;
     let branch = if task.summary.branch.trim().is_empty() {
         let b = task_branch_name(id, &task.summary.title);
-        ctx.client.set_branch(id, &b)?;
+        ctx.client.set_branch(id, &b).map_err(RunError::setup)?;
         b
     } else {
         task.summary.branch.trim().to_string()
     };
     // Avant toute opération git : l'erreur renvoie la tâche en revue avec
     // l'explication (`spawn_task`).
-    git::ensure_not_base(&branch, &base, &project)?;
+    git::ensure_not_base(&branch, &base, &project).map_err(RunError::invalid)?;
     let wt = task_worktree(&ctx.cfg, &project, id);
-    prepare_worktree(&repo, &wt, &branch, &base)?;
+    let reset_note = prepare_worktree(&repo, &wt, &branch, &base).map_err(RunError::setup)?;
+    if let Some(note) = &reset_note {
+        println!("[#{id}] {note}");
+        let _ = ctx.client.comment(id, note, "comment");
+    }
     // Agent d'une exécution précédente qui a survécu à son worker (tué hors
     // systemd : `claude` est rattaché à init) : arrêté avant d'en lancer un
     // second dans le même worktree.
@@ -495,9 +594,12 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
             "comment",
         );
     }
-    let task = ctx.client.task(id)?;
+    let task = ctx.client.task(id).map_err(RunError::setup)?;
 
     let mut prompt = agent_prompt(&task, &branch, &base, &wt);
+    if let Some(note) = &reset_note {
+        prompt.push_str(&format!("\nNote: {note} Check whether it holds work missing from `{branch}`.\n"));
+    }
     // Changements non commités d'une exécution précédente (agent arrêté par
     // une limite…) : l'agent repart de là.
     let resumed = resumed || !git::is_clean(&wt);
@@ -514,7 +616,24 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     // demandés) ne compte pas comme un travail produit par cet agent.
     let before = git::work_state(&wt, &branch);
     let started = Instant::now();
-    let (outcome, log_path, limit) = run_agent(ctx, agent, id, &wt, &prompt, "progress", &announce)?;
+    // `run_agent` n'échoue qu'avant d'avoir lancé l'agent.
+    let (outcome, log_path, limit) = run_agent(ctx, agent, id, &wt, &prompt, "progress", &announce).map_err(RunError::setup)?;
+    finish_task(ctx, agent, id, &wt, &branch, &base, (outcome, log_path, limit), before, started).map_err(RunError::run)
+}
+
+/// Suite de `run_task` une fois l'agent terminé.
+#[allow(clippy::too_many_arguments)]
+fn finish_task(
+    ctx: &Ctx,
+    agent: &str,
+    id: i64,
+    wt: &Path,
+    branch: &str,
+    base: &str,
+    (outcome, log_path, limit): (Outcome, PathBuf, Option<agent_log::Limit>),
+    before: git::WorkState,
+    started: Instant,
+) -> Result<()> {
     match &outcome {
         Outcome::Lost(reason) => {
             println!("[#{id}] stopped: the task was taken over ({reason}).");
@@ -536,9 +655,9 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     }
     // Filet de sécurité : les commits non poussés partent sur la branche de
     // la tâche (jamais sur la base).
-    let produced = git::work_state(&wt, &branch) != before;
-    let pushed = push_leftovers(&wt, &branch, &base);
-    let dirty = !git::is_clean(&wt);
+    let produced = git::work_state(wt, branch) != before;
+    let pushed = push_leftovers(wt, branch, base);
+    let dirty = !git::is_clean(wt);
     let task = ctx.client.task(id)?;
     let still_mine = task.summary.status == "progress" && task.summary.claimed_by.as_deref() == Some(&ctx.claimer);
     if still_mine {
@@ -628,23 +747,66 @@ fn reap(what: &str, handle: JoinHandle<()>) {
     }
 }
 
-/// Lance le traitement d'une tâche dans un thread ; une erreur de
-/// préparation, ou un panic, renvoie la tâche en revue avec l'explication.
+/// Vrai si la tâche est encore en cours et prise par ce worker : seul cas
+/// où une erreur la fait changer d'état (pas de déplacement après une
+/// soumission, une reprise par un humain…). Erreur si le serveur ne répond pas.
+fn still_mine(ctx: &Ctx, id: i64) -> Result<bool> {
+    let t = ctx.client.task(id)?;
+    Ok(t.summary.status == "progress" && t.summary.claimed_by.as_deref() == Some(&ctx.claimer))
+}
+
+/// Rend compte sur le tableau d'une erreur de `run_task` : avant le
+/// lancement de l'agent, retour en todo (et pause des agents : l'erreur
+/// tient souvent à la machine ou au réseau) ; tâche invalide ou erreur
+/// après le lancement, passage en revue. Rien si la tâche n'est plus en
+/// cours à nous (déjà soumise, reprise…).
+fn report_failure(ctx: &Ctx, id: i64, phase: Phase, error: &str) {
+    eprintln!("[#{id}] error: {error}");
+    match still_mine(ctx, id) {
+        Ok(true) => {}
+        Ok(false) => {
+            println!("[#{id}] the task is no longer in progress for this worker: left as is.");
+            return;
+        }
+        Err(e) => {
+            eprintln!("[#{id}] could not check the task before reporting the error: {e:#}");
+            return;
+        }
+    }
+    let result = match phase {
+        Phase::Setup => {
+            let until = SystemTime::now() + QUICK_FAILURE_PAUSE;
+            ctx.pause_until(until);
+            let note = format!(
+                "The worker could not start the agent: {error}\n\nNothing was produced: back to todo; the worker pauses \
+                 agents for about {} min.",
+                QUICK_FAILURE_PAUSE.as_secs() / 60
+            );
+            ctx.client.release(id, Some("todo"), Some(&note)).map(|_| ())
+        }
+        Phase::Invalid | Phase::Run => {
+            let note = format!("The worker could not run the task: {error}");
+            ctx.client.move_to(id, "review", Some(&note)).map(|_| ())
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("[#{id}] could not report the error: {e:#}");
+    }
+}
+
+/// Lance le traitement d'une tâche dans un thread ; une erreur, ou un
+/// panic, est rapportée sur le tableau (`report_failure`).
 fn spawn_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: PathBuf, resumed: bool) -> (i64, JoinHandle<()>) {
     let (ctx, agent) = (ctx.clone(), agent.to_string());
     let id = task.summary.id;
     (id, thread::spawn(move || {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(&ctx, &agent, task, project, repo, resumed)));
-        let failure = match run {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(format!("{e:#}")),
-            Err(payload) => Some(format!("the worker thread panicked: {}", panic_message(payload.as_ref()))),
-        };
-        if let Some(e) = failure {
-            eprintln!("[#{id}] error: {e}");
-            let note = format!("The worker could not run the task: {e}");
-            if let Err(e2) = ctx.client.move_to(id, "review", Some(&note)) {
-                eprintln!("[#{id}] could not report the error: {e2}");
+        match run {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => report_failure(&ctx, id, e.phase, &format!("{:#}", e.error)),
+            Err(payload) => {
+                let e = format!("the worker thread panicked: {}", panic_message(payload.as_ref()));
+                report_failure(&ctx, id, Phase::Run, &e);
             }
         }
     }))
@@ -1402,8 +1564,9 @@ mod tests {
             agent: String::new(),
         };
         let task = state.lock().unwrap().clone();
-        let e = run_task(&ctx, "claude", task, project.clone(), repo.clone(), false).unwrap_err().to_string();
-        assert!(e.contains("base branch"), "{e}");
+        let e = run_task(&ctx, "claude", task, project.clone(), repo.clone(), false).unwrap_err();
+        assert_eq!(e.phase, Phase::Invalid);
+        assert!(e.error.to_string().contains("base branch"), "{}", e.error);
         // Ni worktree, ni agent, et le main local garde son commit non poussé.
         let wt = task_worktree(&ctx.cfg, &project, 44);
         assert!(!wt.exists());
@@ -1489,5 +1652,89 @@ mod tests {
         let wt = ctx.cfg.work_dir().join("repo/clone");
         assert_eq!(git(&wt, &["log", "-1", "--format=%s", "origin/task/46"]).unwrap(), "new");
         std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_failure_before_the_agent_starts_sends_the_task_back_to_todo() {
+        let state = Arc::new(Mutex::new(task(49, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, _) = fake_ctx("setupfail", fake_server(state.clone()), "touch agent-ran");
+        // Pas de dépôt : le fetch échoue.
+        let repo = ctx.cfg.work_dir().join("no-repo");
+        let project = Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: "main".into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let t = state.lock().unwrap().clone();
+        let e = run_task(&ctx, "claude", t, project, repo, false).unwrap_err();
+        assert_eq!(e.phase, Phase::Setup);
+        report_failure(&ctx, 49, e.phase, &format!("{:#}", e.error));
+        let t = state.lock().unwrap().clone();
+        assert_eq!(t.summary.status, "todo", "{:?}", t.log);
+        assert!(t.summary.claimed_by.is_none());
+        assert!(ctx.paused_for().is_some(), "agents are paused");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_failure_after_submission_moves_nothing() {
+        let state = Arc::new(Mutex::new(task(50, "review", vec![entry(1, ME, "move", "progress → review")])));
+        let (ctx, _) = fake_ctx("aftersubmit", fake_server(state.clone()), "true");
+        for phase in [Phase::Run, Phase::Setup, Phase::Invalid] {
+            report_failure(&ctx, 50, phase, "boom");
+        }
+        let t = state.lock().unwrap().clone();
+        assert_eq!(t.summary.status, "review");
+        assert_eq!(t.log.len(), 1, "{:?}", t.log);
+        assert!(ctx.paused_for().is_none());
+        // Encore en cours à nous : filet de sécurité vers la revue.
+        state.lock().unwrap().summary.status = "progress".into();
+        report_failure(&ctx, 50, Phase::Run, "boom");
+        assert_eq!(state.lock().unwrap().summary.status, "review");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_diverged_from_a_rewritten_remote_branch_is_reset_with_a_backup() {
+        let dir = std::env::temp_dir().join(format!("tkd-worker-diverged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let branch = "task/51";
+        let repo = repo_with_pushed_branch(&dir, branch);
+        let wt = dir.join("wt");
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+        assert_eq!(prepare_worktree(&repo, &wt, branch, "main").unwrap(), None);
+        let g = |cwd: &Path, args: &[&str]| {
+            let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@t"];
+            all.extend_from_slice(args);
+            git(cwd, &all).unwrap()
+        };
+        // Commit local (ancienne version) et changement non commité...
+        g(&wt, &["commit", "-q", "--allow-empty", "-m", "local only"]);
+        std::fs::write(wt.join("wip.txt"), "wip").unwrap();
+        let old_head = git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        // ... pendant que la branche est réécrite sur le remote (rebase au déploiement).
+        let other = dir.join("other");
+        g(&dir, &["clone", "-q", &dir.join("origin.git").to_string_lossy(), &other.to_string_lossy()]);
+        g(&other, &["checkout", "-q", branch]);
+        g(&other, &["commit", "-q", "--amend", "--allow-empty", "-m", "rebased"]);
+        g(&other, &["push", "-q", "--force", "origin", branch]);
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+
+        let note = prepare_worktree(&repo, &wt, branch, "main").unwrap().expect("a reset note");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).unwrap(), git(&repo, &["rev-parse", &format!("origin/{branch}")]).unwrap());
+        assert!(git::is_clean(&wt));
+        assert!(!wt.join("wip.txt").exists());
+        // Sauvegarde : le commit local et le changement non commité.
+        let backup = git(&wt, &["for-each-ref", "--format=%(refname:short)", "refs/heads/tikedenn-backup/"]).unwrap();
+        assert!(backup.starts_with("tikedenn-backup/task/51-"), "{backup}");
+        assert!(note.contains(&backup), "{note}");
+        assert_eq!(git(&wt, &["rev-parse", &format!("{backup}~1")]).unwrap(), old_head);
+        assert_eq!(git(&wt, &["show", &format!("{backup}:wip.txt")]).unwrap(), "wip");
+        // Déjà à jour : rien à faire.
+        assert_eq!(prepare_worktree(&repo, &wt, branch, "main").unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

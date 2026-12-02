@@ -9,7 +9,7 @@ use crate::diff_jobs::{self, Progress, Registry, Stage};
 use crate::highlight;
 use crate::quality::{self, QualityReport};
 use crate::sast;
-use crate::board::{fetch_task_with_token, is_safe_branch, TaskRow};
+use crate::tasks::{fetch_task_with_token, is_safe_branch, TaskRow};
 use crate::projects::{fetch_url, is_https_url, is_safe_repo_url};
 use crate::web::{render, AppResult};
 use crate::AppState;

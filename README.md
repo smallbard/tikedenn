@@ -82,6 +82,8 @@ these transitions are reserved for humans (enforced by the server).
     findings are to be confirmed by reading the code.
   - **Diff**: the files with syntax highlighting; quality items link to their
     file.
+
+  ![Code quality tab: complexity, duplication and SAST tables with review comments](docs/quality.png)
 - **Shared projects**: git repository (+ personal token for a private https
   repository), base branch (main/master by default), `publish` name and
   **agent**: the worker's default, Claude Code, pi, or *None* — a project

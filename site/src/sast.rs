@@ -200,10 +200,18 @@ fn is_comment(line: &str) -> bool {
         && !t.starts_with("#include") && !t.starts_with("#define")
 }
 
-/// Masque une valeur secrète (garde 4 caractères).
+/// Masque une valeur secrète (garde 4 caractères) ; pour `nom = "valeur"`,
+/// seule la valeur entre guillemets est masquée.
 fn mask(line: &str, start: usize, end: usize) -> String {
-    let secret = &line[start..end];
-    let keep: String = secret.chars().take(4).collect();
+    let found = &line[start..end];
+    let (start, end) = match found.find(['"', '\'']) {
+        Some(q) => {
+            let close = found[q + 1..].find(['"', '\'']).map_or(found.len(), |c| q + 1 + c);
+            (start + q + 1, start + close)
+        }
+        None => (start, end),
+    };
+    let keep: String = line[start..end].chars().take(4).collect();
     format!("{}{keep}…[masked]{}", &line[..start], &line[end..])
 }
 
@@ -333,5 +341,12 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(!found[0].snippet.contains(&tok) && !found[0].context.contains(&tok));
         assert!(found[0].snippet.contains("ghp_…[masked]"));
+        let files = [AddedLines {
+            path: "a.py".into(),
+            file_index: 0,
+            lines: vec![(1, r#"DB_PASSWORD = "hunter2hunter""#.into())],
+            ignored: false,
+        }];
+        assert_eq!(scan(&files).0[0].snippet, r#"DB_PASSWORD = "hunt…[masked]""#);
     }
 }

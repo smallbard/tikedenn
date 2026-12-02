@@ -537,6 +537,7 @@ form.rowform label.field select { min-width: 0; width: 100%; }
 .q-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .q-table td.delta { color: var(--muted); }
 .q-table code { overflow-wrap: anywhere; }
+.q-table a.goto-file { white-space: nowrap; }
 .q-review { width: 1%; min-width: 6rem; }
 .lvl { display: inline-block; min-width: 2rem; text-align: center; border-radius: 4px; padding: 0 0.3rem; font-weight: 600; }
 .lvl-low { color: #5fb86f; }

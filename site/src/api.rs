@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn agent(name: &str) -> Actor {
-        let user = CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0 };
+        let user = CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() };
         Actor::Agent { user, token: name.into() }
     }
 
@@ -518,7 +518,7 @@ mod tests {
     }
 
     fn human() -> Actor {
-        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0 })
+        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() })
     }
 
     fn approved_sha(conn: &Connection, id: i64) -> String {

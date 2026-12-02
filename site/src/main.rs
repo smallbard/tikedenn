@@ -2,6 +2,7 @@ mod admin;
 mod api;
 mod auth;
 mod board;
+mod csrf;
 mod db;
 mod diff_jobs;
 mod files;
@@ -127,7 +128,10 @@ async fn main() -> anyhow::Result<()> {
     // activée par défaut (utile pour le dev local).
     let mut public = Router::new()
         .route("/login", get(auth::login_form).post(auth::login))
-        .route("/logout", post(auth::logout))
+        .route(
+            "/logout",
+            post(auth::logout).route_layer(middleware::from_fn_with_state(state.clone(), csrf::protect)),
+        )
         .nest_service("/static", ServeDir::new(static_dir));
     if util::registration_enabled() {
         public = public.route(
@@ -177,11 +181,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/settings/tokens", get(tokens::list).post(tokens::create))
         .route("/settings/tokens/{id}/delete", post(tokens::delete))
         .merge(admin)
+        // CSRF (jeton + provenance) sur toutes les requêtes non sûres, après
+        // l'authentification (route_layer : le dernier ajouté passe en premier).
+        .route_layer(middleware::from_fn_with_state(state.clone(), csrf::protect))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth,
         ))
-        .layer(DefaultBodyLimit::max(11 * 1024 * 1024));
+        .layer(DefaultBodyLimit::max(csrf::MAX_BODY));
 
     // API des agents (JSON) et serveur MCP : authentification par token
     // (Authorization: Bearer), pas par cookie.

@@ -1,3 +1,10 @@
+// Jeton CSRF de la session (balise meta de base.html), à joindre en en-tête
+// X-CSRF-Token à tout POST fait par fetch (htmx : voir base.html).
+function tkdCsrf() {
+  var m = document.querySelector('meta[name="csrf-token"]');
+  return m ? m.content : '';
+}
+
 // Champs Markdown (description, critères d'acceptation) : onglets
 // Preview / Edit, aperçu rendu par le serveur (POST /markdown) et graphes
 // mermaid dessinés dans le navigateur. mermaid.min.js (~5 Mo) n'est chargé
@@ -52,7 +59,7 @@
     if (field.dataset.rendered === text) return;
     fetch('/markdown', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': tkdCsrf() },
       body: new URLSearchParams({ text: text })
     })
       .then(function (r) { return r.ok ? r.text() : Promise.reject(new Error(r.statusText)); })
@@ -274,7 +281,7 @@
     if (dialog && dialog.open) dialog.close();
     if (!run) return;
     clearTimeout(run.timer);
-    if (cancel && run.job && !run.done) fetch(jobUrl(run) + '/cancel', { method: 'POST' }).catch(function () {});
+    if (cancel && run.job && !run.done) fetch(jobUrl(run) + '/cancel', { method: 'POST', headers: { 'X-CSRF-Token': tkdCsrf() } }).catch(function () {});
   }
 
   // En cas de souci (réseau, calcul expiré…), navigation classique : la
@@ -305,12 +312,12 @@
     current = run;
     update(0, 'Starting…');
     ui().showModal();
-    fetch('/tasks/' + task + '/diff/jobs', { method: 'POST', headers: { Accept: 'application/json' } })
+    fetch('/tasks/' + task + '/diff/jobs', { method: 'POST', headers: { Accept: 'application/json', 'X-CSRF-Token': tkdCsrf() } })
       .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error(r.status)); })
       .then(function (j) {
         if (current !== run) {
           // Annulé avant d'avoir reçu l'identifiant du calcul.
-          if (j.job) fetch('/tasks/' + task + '/diff/jobs/' + encodeURIComponent(j.job) + '/cancel', { method: 'POST' });
+          if (j.job) fetch('/tasks/' + task + '/diff/jobs/' + encodeURIComponent(j.job) + '/cancel', { method: 'POST', headers: { 'X-CSRF-Token': tkdCsrf() } });
           return;
         }
         if (!j.job) return fallback(run);

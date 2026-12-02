@@ -483,6 +483,8 @@ pub struct DashboardTemplate {
 #[derive(Template)]
 #[template(path = "board_frag.html")]
 pub struct BoardTemplate {
+    /// Pour le jeton CSRF des formulaires du fragment.
+    pub user: Option<CurrentUser>,
     pub selected_project: i64,
     pub columns: Vec<Column>,
     pub suspension: Option<workflow::Suspension>,
@@ -585,7 +587,7 @@ pub async fn board_fragment(
     let conn = state.conn()?;
     let projects = fetch_projects(&conn, user.id)?;
     let columns = board_columns(&conn, user.id, &projects, selected)?;
-    Ok(render(&BoardTemplate { selected_project: selected, columns, suspension: workflow::suspension(&conn)? }))
+    Ok(render(&BoardTemplate { user: Some(user), selected_project: selected, columns, suspension: workflow::suspension(&conn)? }))
 }
 
 /// Page de création d'une tâche (formulaire sur sa propre page).
@@ -1113,7 +1115,7 @@ mod tests {
     }
 
     fn human() -> Actor {
-        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0 })
+        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() })
     }
 
     /// Le formulaire tel que la page d'édition l'affiche pour la tâche 1

@@ -136,7 +136,7 @@
     body.set('status', col.dataset.status);
     var r = await fetch('/tasks/' + id + '/move', {
       method: 'post',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': tkdCsrf() },
       body: body.toString(),
     });
     if (r.ok) location.reload();

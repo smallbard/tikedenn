@@ -4,7 +4,7 @@
 <h1>Projects <small style="font-weight:normal">(shared by all users)</small></h1>
 {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
 
-<form method="post" action="/projects" class="rowform new-project">
+<form method="post" action="/projects" class="rowform new-project">{% include "csrf_field.html" %}
   <input name="name" placeholder="Project name" required maxlength="64" class="grow">
   <input name="git_repo" placeholder="Git repository URL (optional)" class="grow">
   <input name="git_token" type="password" placeholder="Your git token for private repo (optional)" autocomplete="new-password" maxlength="256" class="grow">
@@ -40,7 +40,7 @@
     </p>
     {% endif %}
     {% endif %}
-    <form method="post" action="/projects/{{ p.id }}" class="rowform">
+    <form method="post" action="/projects/{{ p.id }}" class="rowform">{% include "csrf_field.html" %}
       <label class="field"><span>Name</span><input name="name" value="{{ p.name }}" required maxlength="64" class="grow"></label>
       <label class="field"><span>Git repository</span><input name="git_repo" value="{{ p.git_repo }}" placeholder="Git repository URL" class="grow"></label>
       <label class="field"><span>Git token</span><input name="git_token" type="password" placeholder="Leave empty to keep the current token" autocomplete="new-password" maxlength="256" class="grow"></label>
@@ -56,7 +56,7 @@
       <button type="submit">Save</button>
     </form>
     <form method="post" action="/projects/{{ p.id }}/delete" class="rowform"
-          onsubmit="return confirm('Delete this project? Its tasks are kept without a project.')">
+          onsubmit="return confirm('Delete this project? Its tasks are kept without a project.')">{% include "csrf_field.html" %}
       <button type="submit" class="linklike danger">Delete</button>
     </form>
   </div>

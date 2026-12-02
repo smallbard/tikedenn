@@ -123,6 +123,7 @@ pub async fn set_password(
         ));
     }
     let hash = hash_password(password)
+        .await
         .ok_or_else(|| AppError::Internal("password hashing failed".into()))?;
     let mut conn = state.conn()?;
     let tx = conn.transaction()?;

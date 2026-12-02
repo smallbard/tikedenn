@@ -517,15 +517,17 @@ pub fn save_deps(conn: &Connection, task_id: i64, deps: &[i64]) -> rusqlite::Res
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 pub struct DashboardTemplate {
-    pub user: Option<CurrentUser>,
     pub projects: Vec<ProjectRow>,
-    /// Id du projet de filtre sélectionné (0 = tous).
-    pub selected_project: i64,
-    pub columns: Vec<Column>,
-    /// Agents suspendus depuis le tableau (bandeau et bouton).
-    pub suspension: Option<workflow::Suspension>,
-    /// Colonne done complète (`?done=all`), préservée au rafraîchissement.
-    pub all_done: bool,
+    /// Le tableau, inclus par le gabarit (`board_frag.html`) : ses champs
+    /// sont accessibles directement via `Deref`.
+    pub board: BoardTemplate,
+}
+
+impl std::ops::Deref for DashboardTemplate {
+    type Target = BoardTemplate;
+    fn deref(&self) -> &BoardTemplate {
+        &self.board
+    }
 }
 
 /// Le tableau seul (rafraîchissement périodique htmx).
@@ -534,9 +536,12 @@ pub struct DashboardTemplate {
 pub struct BoardTemplate {
     /// Pour le jeton CSRF des formulaires du fragment.
     pub user: Option<CurrentUser>,
+    /// Id du projet de filtre sélectionné (0 = tous).
     pub selected_project: i64,
     pub columns: Vec<Column>,
+    /// Agents suspendus depuis le tableau (bandeau et bouton).
     pub suspension: Option<workflow::Suspension>,
+    /// Colonne done complète (`?done=all`), préservée au rafraîchissement.
     pub all_done: bool,
 }
 
@@ -617,24 +622,30 @@ fn board_columns(conn: &Connection, projects: &[ProjectRow], selected: i64, all_
     Ok(columns)
 }
 
+/// Projets visibles et tableau (filtre projet, colonne done limitée ou
+/// complète) : partagé par la page et son fragment rafraîchi.
+fn load_board(state: &AppState, user: CurrentUser, q: &BoardQuery) -> AppResult<(Vec<ProjectRow>, BoardTemplate)> {
+    let selected = q.project.unwrap_or(0);
+    let conn = state.conn()?;
+    let projects = fetch_projects(&conn, user.id)?;
+    let board = BoardTemplate {
+        columns: board_columns(&conn, &projects, selected, q.all_done())?,
+        suspension: workflow::suspension(&conn)?,
+        user: Some(user),
+        selected_project: selected,
+        all_done: q.all_done(),
+    };
+    Ok((projects, board))
+}
+
 /// Tableau de bord : le kanban, filtrable par projet.
 pub async fn dashboard(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<BoardQuery>,
 ) -> AppResult {
-    let selected = q.project.unwrap_or(0);
-    let conn = state.conn()?;
-    let projects = fetch_projects(&conn, user.id)?;
-    let columns = board_columns(&conn, &projects, selected, q.all_done())?;
-    Ok(render(&DashboardTemplate {
-        user: Some(user),
-        projects,
-        selected_project: selected,
-        columns,
-        suspension: workflow::suspension(&conn)?,
-        all_done: q.all_done(),
-    }))
+    let (projects, board) = load_board(&state, user, &q)?;
+    Ok(render(&DashboardTemplate { projects, board }))
 }
 
 /// Fragment du tableau, rechargé périodiquement par htmx (suivi en direct
@@ -644,17 +655,8 @@ pub async fn board_fragment(
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<BoardQuery>,
 ) -> AppResult {
-    let selected = q.project.unwrap_or(0);
-    let conn = state.conn()?;
-    let projects = fetch_projects(&conn, user.id)?;
-    let columns = board_columns(&conn, &projects, selected, q.all_done())?;
-    Ok(render(&BoardTemplate {
-        user: Some(user),
-        selected_project: selected,
-        columns,
-        suspension: workflow::suspension(&conn)?,
-        all_done: q.all_done(),
-    }))
+    let (_, board) = load_board(&state, user, &q)?;
+    Ok(render(&board))
 }
 
 /// Page de création d'une tâche (formulaire sur sa propre page).

@@ -251,6 +251,7 @@ fn rebase_with_agent(ctx: &Ctx, agent: &str, task: &TaskDetail, project: &Projec
     let tail = tail_file(&log_path, 30, 3000);
     let what = match &outcome {
         Outcome::Lost(reason) => bail!("the task was taken over ({reason})."),
+        Outcome::Stopped(reason) => bail!("the agent was stopped: {reason}."),
         Outcome::TimedOut => format!("was stopped after {} minutes", ctx.cfg.worker.agent_timeout_minutes),
         Outcome::Exited(s) => format!("exited ({s})"),
     };

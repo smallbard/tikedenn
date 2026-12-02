@@ -4,7 +4,8 @@
 //! libération d'une prise en charge.
 
 use crate::auth::CurrentUser;
-use crate::board::{fetch_task_with_token, is_safe_branch, redirect_edit, wf_redirect, TaskRow};
+use crate::board::{redirect_edit, wf_redirect};
+use crate::tasks::{fetch_task_with_token, is_safe_branch, TaskRow};
 use crate::git_diff;
 use crate::projects::is_safe_repo_url;
 use crate::web::{render, AppError, AppResult};

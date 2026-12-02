@@ -2,7 +2,7 @@
 //! `tokens`). Les fonctions `op_*` portent la logique, partagée avec le
 //! serveur MCP (`mcp`) ; les handlers ne font que (dé)sérialiser.
 
-use crate::board::{self, find_task, insert_task, TaskFilter, ValidTask};
+use crate::tasks::{self, find_task, insert_task, TaskFilter, ValidTask};
 use crate::files::{self, MAX_FILE_SIZE};
 use crate::projects::{fetch_projects, find_project};
 use crate::review::MAX_LOG_BODY;
@@ -124,7 +124,7 @@ pub fn op_list_tasks(
         Some(p) => Some(project_id(conn, actor, p)?),
         None => None,
     };
-    let tasks = board::fetch_tasks(conn, &TaskFilter { project_id, status, done_limit: None })?;
+    let tasks = tasks::fetch_tasks(conn, &TaskFilter { project_id, status, done_limit: None })?;
     Ok(tasks.iter().map(|t| t.to_summary()).collect())
 }
 
@@ -147,9 +147,9 @@ fn create_task_tx(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiResult
         None => None,
     };
     let priority = c.priority.unwrap_or(DEFAULT_PRIORITY);
-    let deps = board::normalize_deps(&c.depends_on);
+    let deps = tasks::normalize_deps(&c.depends_on);
     let (title, project_id, branch) =
-        board::validate_task(conn, 0, &c.title, project, priority, &c.branch, &deps)?.map_err(ApiError::invalid)?;
+        tasks::validate_task(conn, 0, &c.title, project, priority, &c.branch, &deps)?.map_err(ApiError::invalid)?;
     let id = insert_task(
         conn,
         actor,
@@ -193,9 +193,9 @@ fn patch_task_tx(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> Ap
     let title = p.title.as_deref().unwrap_or(&task.summary.title);
     let priority = p.priority.unwrap_or(task.summary.priority);
     let branch = p.branch.as_deref().unwrap_or(&task.summary.branch);
-    let deps = board::normalize_deps(p.depends_on.as_deref().unwrap_or(&task.depends_on));
+    let deps = tasks::normalize_deps(p.depends_on.as_deref().unwrap_or(&task.depends_on));
     let (title, project, branch) =
-        board::validate_task(conn, id, title, project, priority, branch, &deps)?.map_err(ApiError::invalid)?;
+        tasks::validate_task(conn, id, title, project, priority, branch, &deps)?.map_err(ApiError::invalid)?;
     let description = p.description.as_deref().map_or(task.description.clone(), |d| d.trim().to_string());
     let acceptance = p.acceptance.as_deref().map_or(task.acceptance.clone(), |a| a.trim().to_string());
 
@@ -206,14 +206,14 @@ fn patch_task_tx(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> Ap
         project_id: task.summary.project_id,
         priority: task.summary.priority,
         branch: task.summary.branch.clone(),
-        depends_on: board::normalize_deps(&task.depends_on),
+        depends_on: tasks::normalize_deps(&task.depends_on),
     };
     let new = ValidTask { title, description, acceptance, project_id: project, priority, branch, depends_on: deps };
     // Spécification (contenu du prompt des agents) modifiée par un agent :
     // nouvelle validation humaine si la tâche attendait en todo.
     let spec_changed = new.title != old.title || new.description != old.description || new.acceptance != old.acceptance;
     let revalidate = spec_changed && workflow::agent_spec_edit_needs_validation(conn, actor, id)?;
-    if !board::apply_task_changes(conn, actor, id, &old, &new)? {
+    if !tasks::apply_task_changes(conn, actor, id, &old, &new)? {
         return Ok(task);
     }
     if revalidate {

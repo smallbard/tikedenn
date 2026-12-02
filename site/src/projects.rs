@@ -2,7 +2,7 @@
 //! utilisateur peut y associer son propre token git (table `project_tokens`).
 
 use crate::auth::CurrentUser;
-use crate::board::is_safe_branch;
+use crate::tasks::is_safe_branch;
 use crate::web::{redirect_with_error, render, AppResult};
 use crate::AppState;
 use askama::Template;

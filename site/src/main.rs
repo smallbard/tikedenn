@@ -18,6 +18,7 @@ mod quality;
 mod repo_guard;
 mod review;
 mod sast;
+mod tasks;
 mod tokens;
 mod util;
 mod web;

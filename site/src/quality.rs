@@ -7,6 +7,7 @@
 use crate::highlight::CodeLine;
 use crate::review::Note;
 use crate::sast::Finding;
+use crate::util::Fnv64;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -602,16 +603,30 @@ const KEYWORDS: &[&str] = &[
 /// Lignes qui ne comptent pas (imports, directives, attributs).
 const SKIPPED_FIRST: &[&str] = &["use", "import", "from", "package", "include", "require", "extern", "mod", "#", "@"];
 
-/// Ligne significative : numéro, empreinte normalisée et empreinte exacte.
+/// Ligne significative : numéro, empreinte normalisée et empreinte exacte
+/// (stables : l'ancre `dup:` en dérive).
 struct SigLine {
     line: usize,
     norm: u64,
     exact: u64,
+    /// Empreinte normalisée de l'ancien format d'ancre (`DefaultHasher`),
+    /// pour rattacher les commentaires posés avant les ancres stables.
+    legacy_norm: u64,
 }
 
+/// Empreinte en mémoire (index des fenêtres) : jamais enregistrée.
 fn hash_of<T: Hash + ?Sized>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
+    h.finish()
+}
+
+/// Empreinte stable d'une suite de jetons (séparés par 0xff, absent de l'UTF-8).
+fn tokens_hash(toks: &[&str]) -> u64 {
+    let mut h = Fnv64::new();
+    for t in toks {
+        h.write(t.as_bytes()).write(&[0xff]);
+    }
     h.finish()
 }
 
@@ -646,7 +661,7 @@ fn sig_lines(text: &str, lang: Lang) -> Vec<SigLine> {
             })
             .collect();
         let exact: Vec<&str> = ts.iter().map(|t| t.text).collect();
-        out.push(SigLine { line, norm: hash_of(&norm), exact: hash_of(&exact) });
+        out.push(SigLine { line, norm: tokens_hash(&norm), exact: tokens_hash(&exact), legacy_norm: hash_of(&norm) });
     }
     out
 }
@@ -685,6 +700,8 @@ pub struct Loc {
 /// Bloc de code ajouté dupliqué ailleurs.
 pub struct DupBlock {
     pub anchor: String,
+    /// Ancre de l'ancien format (sans chemin), voir `attach_notes`.
+    pub legacy_anchor: String,
     pub context: String,
     /// Lignes significatives du bloc.
     pub lines: usize,
@@ -832,20 +849,37 @@ impl QualityReport {
     }
 
     /// Répartit les commentaires de revue sur les éléments affichés ; les
-    /// autres vont dans `other_notes`.
-    pub fn attach_notes(&mut self, mut notes: HashMap<String, Vec<Note>>) {
+    /// autres vont dans `other_notes`. Les commentaires posés sous l'ancien
+    /// format d'ancre (`DefaultHasher`, sans chemin pour `dup:`) sont aussi
+    /// rattachés ; renvoie les couples (ancienne ancre, nouvelle) utilisés,
+    /// à réécrire en base (`review::migrate_anchors`) tant que l'ancien
+    /// calcul donne encore le même résultat.
+    pub fn attach_notes(&mut self, mut notes: HashMap<String, Vec<Note>>) -> Vec<(String, String)> {
+        let mut migrated = vec![];
+        let mut take = |anchor: &str, legacy: Option<&str>| -> Vec<Note> {
+            let mut out = notes.remove(anchor).unwrap_or_default();
+            if let Some(old) = legacy.filter(|l| !l.is_empty() && *l != anchor) {
+                if let Some(old_notes) = notes.remove(old) {
+                    out.extend(old_notes);
+                    out.sort_by_key(|n| n.id);
+                    migrated.push((old.to_string(), anchor.to_string()));
+                }
+            }
+            out
+        };
         for f in &mut self.functions {
-            f.notes = notes.remove(&f.anchor).unwrap_or_default();
+            f.notes = take(&f.anchor, None);
         }
         for d in &mut self.duplicates {
-            d.notes = notes.remove(&d.anchor).unwrap_or_default();
+            d.notes = take(&d.anchor, Some(&d.legacy_anchor));
         }
         for f in &mut self.findings {
-            f.notes = notes.remove(&f.anchor).unwrap_or_default();
+            f.notes = take(&f.anchor, Some(&f.legacy_anchor));
         }
         let mut rest: Vec<Note> = notes.into_values().flatten().collect();
         rest.sort_by_key(|n| n.id);
         self.other_notes = rest;
+        migrated
     }
 }
 
@@ -1041,6 +1075,16 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
         }
     }
     report.duplicated_lines = dup_lines.len();
+    // Blocs de même forme dans un même fichier : ancres distinguées par
+    // leur rang (ordre de création : position dans le fichier).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for b in &mut blocks {
+        let k = counts.entry(b.anchor.clone()).or_default();
+        if *k > 0 {
+            b.anchor = format!("{}#{k}", b.anchor);
+        }
+        *k += 1;
+    }
     blocks.sort_by(|a, b| (b.lines * (b.others.len() + 1)).cmp(&(a.lines * (a.others.len() + 1))));
     report.hidden_duplicates = blocks.len().saturating_sub(MAX_DUPLICATES);
     blocks.truncate(MAX_DUPLICATES);
@@ -1073,14 +1117,20 @@ fn make_block(
 ) -> DupBlock {
     let here = make_loc(corpus, changed, fi, s, len, true);
     let others: Vec<Loc> = others.iter().take(10).map(|&(g, t, id)| make_loc(corpus, changed, g, t, len, id)).collect();
-    let norm: Vec<u64> = corpus[fi].sig[s..s + len].iter().map(|l| l.norm).collect();
+    let sig = &corpus[fi].sig[s..s + len];
+    let mut h = Fnv64::new();
+    for l in sig {
+        h.write(&l.norm.to_le_bytes());
+    }
+    let legacy: Vec<u64> = sig.iter().map(|l| l.legacy_norm).collect();
     let mut wheres: Vec<String> = others.iter().take(3).map(|o| format!("{}:{}-{}", o.path, o.start, o.end)).collect();
     if others.len() > 3 {
         wheres.push("…".into());
     }
     let kind = if others.iter().all(|o| o.identical) { "duplicated" } else { "near-duplicate" };
     DupBlock {
-        anchor: format!("dup:{:016x}", hash_of(&norm)),
+        anchor: format!("dup:{}:{:016x}", here.path, h.finish()),
+        legacy_anchor: format!("dup:{:016x}", hash_of(&legacy)),
         context: format!(
             "Code quality — {kind} code ({len} lines) in {}:{}-{}, also in {}",
             here.path,
@@ -1243,6 +1293,78 @@ impl Foo {
             .collect();
         let r = analyze(&[changed("src/new.rs", &new, 1..=10)], &others, false);
         assert!(r.duplicates.is_empty());
+    }
+
+    fn note(id: i64) -> Note {
+        Note { id, author: "a".into(), agent: None, body: format!("n{id}"), created_at: String::new() }
+    }
+
+    /// Bloc court (< `MIN_SIMILAR_LINES`) : seules ses copies exactes sont
+    /// retenues, si bien que deux variantes renommées (même forme) forment
+    /// deux blocs distincts.
+    fn short_block() -> (String, String) {
+        let x: String = BLOCK.lines().take(WINDOW).map(|l| format!("{l}\n")).collect();
+        let y = x.replace("total", "sum").replace("net", "amount");
+        (x, y)
+    }
+
+    /// Ancre `dup:` stable (valeur figée) et propre à chaque fichier : deux
+    /// blocs de même forme dans deux fichiers gardent chacun leurs notes.
+    #[test]
+    fn dup_anchors_are_stable_and_per_file() {
+        let (x, y) = short_block();
+        let r = analyze(
+            &[changed("src/a.rs", &x, 1..=WINDOW), changed("src/b.rs", &y, 1..=WINDOW)],
+            &[Source { path: "src/old1.rs".into(), text: x.clone() }, Source { path: "src/old2.rs".into(), text: y.clone() }],
+            false,
+        );
+        let mut anchors: Vec<&str> = r.duplicates.iter().map(|d| d.anchor.as_str()).collect();
+        anchors.sort();
+        assert_eq!(anchors, vec!["dup:src/a.rs:965347946fd6196c", "dup:src/b.rs:965347946fd6196c"]);
+        // L'ancien format était partagé par les deux blocs.
+        assert_eq!(r.duplicates[0].legacy_anchor, r.duplicates[1].legacy_anchor);
+
+        let mut r = r;
+        let notes = HashMap::from([
+            ("dup:src/a.rs:965347946fd6196c".to_string(), vec![note(1)]),
+            ("dup:src/b.rs:965347946fd6196c".to_string(), vec![note(2)]),
+        ]);
+        assert!(r.attach_notes(notes).is_empty());
+        for d in &r.duplicates {
+            let want = if d.here.path == "src/a.rs" { 1 } else { 2 };
+            assert_eq!(d.notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![want]);
+        }
+        assert!(r.other_notes.is_empty());
+    }
+
+    /// Deux blocs de même forme dans un même fichier : ancres distinctes.
+    #[test]
+    fn dup_anchors_distinct_within_a_file() {
+        let (x, y) = short_block();
+        let new = format!("{x}separator(1, 2, 3);\n{y}");
+        let n = new.lines().count();
+        let r = analyze(
+            &[changed("src/a.rs", &new, 1..=n)],
+            &[Source { path: "src/old1.rs".into(), text: x.clone() }, Source { path: "src/old2.rs".into(), text: y.clone() }],
+            false,
+        );
+        let mut anchors: Vec<&str> = r.duplicates.iter().map(|d| d.anchor.as_str()).collect();
+        anchors.sort();
+        assert_eq!(anchors, vec!["dup:src/a.rs:965347946fd6196c", "dup:src/a.rs:965347946fd6196c#1"]);
+    }
+
+    /// Commentaires posés avec l'ancien format : rattachés et à migrer.
+    #[test]
+    fn legacy_anchor_notes_are_attached() {
+        let new = format!("fn compute() -> R {{\n{BLOCK}}}\n");
+        let mut r = analyze(&[changed("src/a.rs", &new, 1..=10)], &[Source { path: "src/old.rs".into(), text: new.clone() }], false);
+        let (anchor, legacy) = (r.duplicates[0].anchor.clone(), r.duplicates[0].legacy_anchor.clone());
+        assert_ne!(anchor, legacy);
+        let notes = HashMap::from([(legacy.clone(), vec![note(1)]), (anchor.clone(), vec![note(3)]), ("x".to_string(), vec![note(2)])]);
+        let migrated = r.attach_notes(notes);
+        assert_eq!(migrated, vec![(legacy, anchor)]);
+        assert_eq!(r.duplicates[0].notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(r.other_notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![2]);
     }
 
     /// Beaucoup de fonctions Python : linéaire, et chacune garde sa complexité.

@@ -604,7 +604,12 @@ pub async fn task_diff_page(
     // Commentaires de revue déjà posés sur les éléments de qualité.
     let result = match result {
         Ok(mut d) => {
-            d.quality.attach_notes(crate::review::quality_notes(&*state.conn()?, task.id)?);
+            let conn = state.conn()?;
+            let migrated = d.quality.attach_notes(crate::review::quality_notes(&conn, task.id)?);
+            // Anciennes ancres (`DefaultHasher`) réécrites au format stable.
+            if let Err(e) = crate::review::migrate_anchors(&conn, task.id, &migrated) {
+                eprintln!("[tikedenn] migration des ancres de la tâche #{}: {e}", task.id);
+            }
             Ok(d)
         }
         Err(e) => Err(e),

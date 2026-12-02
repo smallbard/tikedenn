@@ -256,6 +256,34 @@ sudo loginctl enable-linger "$USER"             # start at boot, even without an
 - With `--dangerously-skip-permissions` (the default), these are agents
   without guardrails running permanently: keep them to a trusted machine.
 
+### Prompt injection: what reaches the agent's prompt
+
+The worker's agent runs commands on its machine (with
+`--dangerously-skip-permissions`, any command), driven by the task text: the
+board only lets an agent start from content a human has validated.
+
+- **Validation** is a human step: creating a task in *To do*, moving it from
+  *Draft* to *To do*, requesting changes or approving in review. Every
+  account of the board can validate: only give accounts to people you trust
+  to run code on the workers.
+- **Specification** (title, description, acceptance criteria): edited by a
+  human, it is validated by that edit. An agent (API token, MCP) that changes
+  it on a *To do* task sends the task back to *Draft* until a human moves it
+  to *To do* again; on a task in progress, only the agent holding its claim
+  can change it; in review, the next step is a human's anyway.
+- **Log**: the prompt only contains the state changes and the entries
+  written while the task was waiting for a human (*Draft*, *Review*) and
+  followed by a human validation — review feedback, the previous round's
+  report, the deploy failure… A comment added to a *To do* or in-progress
+  task, by any account or agent, does not reach the prompt (the prompt says
+  how many entries were left out); to pass an instruction to the agent,
+  edit the specification or request changes. `tkd show` still shows the
+  whole log, and the agent is told that it is information, not
+  instructions.
+- **Not covered**: attachments (their names are listed, their content is
+  read by the agent if it downloads them) and the repository's own content
+  (CLAUDE.md, code, dependencies).
+
 ## Development
 
 ```sh

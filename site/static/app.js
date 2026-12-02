@@ -224,3 +224,125 @@
     }
   });
 })();
+
+// Liens « Diff » : le diff (fetch du dépôt, comparaison, analyses) peut être
+// long. Il est calculé en arrière-plan pendant qu'une fenêtre affiche sa
+// progression, avec un bouton Cancel ; la page s'ouvre une fois le diff
+// prêt et reprend le résultat (`?job=`). Clic avec modificateur (nouvel
+// onglet…) : navigation normale.
+(function () {
+  'use strict';
+
+  var DIFF_PATH = /^\/tasks\/(\d+)\/diff$/;
+  var POLL_MS = 400;
+  var dialog = null;
+  var current = null; // { href, task, job, timer, done }
+
+  function ui() {
+    if (dialog) return dialog;
+    dialog = document.createElement('dialog');
+    dialog.className = 'progress-dialog';
+    dialog.innerHTML =
+      '<h3>Computing the diff</h3>' +
+      '<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">' +
+      '<div class="progress-bar"></div></div>' +
+      '<p class="progress-info"><span class="progress-stage"></span><span class="progress-pct"></span></p>' +
+      '<div class="progress-actions"><button type="button" class="cancel">Cancel</button></div>';
+    dialog.querySelector('.cancel').addEventListener('click', function () { stop(true); });
+    // Échap : annule aussi le calcul.
+    dialog.addEventListener('cancel', function (e) { e.preventDefault(); stop(true); });
+    document.body.appendChild(dialog);
+    return dialog;
+  }
+
+  function update(percent, stage) {
+    var d = ui();
+    d.querySelector('.progress-bar').style.width = percent + '%';
+    d.querySelector('.progress').setAttribute('aria-valuenow', percent);
+    d.querySelector('.progress-stage').textContent = stage;
+    d.querySelector('.progress-pct').textContent = percent + ' %';
+  }
+
+  function jobUrl(run) {
+    return '/tasks/' + run.task + '/diff/jobs/' + encodeURIComponent(run.job);
+  }
+
+  // Ferme la fenêtre ; `cancel` : annule aussi le calcul côté serveur.
+  function stop(cancel) {
+    var run = current;
+    current = null;
+    if (dialog && dialog.open) dialog.close();
+    if (!run) return;
+    clearTimeout(run.timer);
+    if (cancel && run.job && !run.done) fetch(jobUrl(run) + '/cancel', { method: 'POST' }).catch(function () {});
+  }
+
+  // En cas de souci (réseau, calcul expiré…), navigation classique : la
+  // page calcule alors le diff elle-même.
+  function fallback(run) {
+    if (current === run) location.href = run.href;
+  }
+
+  function poll(run) {
+    fetch(jobUrl(run), { headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error(r.status)); })
+      .then(function (s) {
+        if (current !== run) return;
+        update(s.percent, s.stage);
+        if (s.done) {
+          run.done = true;
+          location.href = run.href + '?job=' + encodeURIComponent(run.job);
+        } else {
+          run.timer = setTimeout(function () { poll(run); }, POLL_MS);
+        }
+      })
+      .catch(function () { fallback(run); });
+  }
+
+  function start(href, task) {
+    stop(true);
+    var run = { href: href, task: task, job: null, timer: null, done: false };
+    current = run;
+    update(0, 'Starting…');
+    ui().showModal();
+    fetch('/tasks/' + task + '/diff/jobs', { method: 'POST', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error(r.status)); })
+      .then(function (j) {
+        if (current !== run) {
+          // Annulé avant d'avoir reçu l'identifiant du calcul.
+          if (j.job) fetch('/tasks/' + task + '/diff/jobs/' + encodeURIComponent(j.job) + '/cancel', { method: 'POST' });
+          return;
+        }
+        if (!j.job) return fallback(run);
+        run.job = j.job;
+        poll(run);
+      })
+      .catch(function () { fallback(run); });
+  }
+
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    var a = e.target.closest && e.target.closest('a[href]');
+    if (!a || a.target) return;
+    var m = DIFF_PATH.exec(a.getAttribute('href'));
+    if (!m) return;
+    e.preventDefault();
+    start(a.getAttribute('href'), m[1]);
+  });
+
+  // Page quittée pendant le calcul : il est annulé.
+  window.addEventListener('pagehide', function () {
+    var run = current;
+    if (run && run.job && !run.done) navigator.sendBeacon(jobUrl(run) + '/cancel');
+  });
+  // Retour arrière vers une page restée en cache : plus de fenêtre ouverte.
+  window.addEventListener('pageshow', function (e) {
+    if (e.persisted) stop(false);
+  });
+
+  // Page du diff : retire `?job=` de l'URL (le résultat ne sert qu'une
+  // fois ; un rechargement recalcule le diff).
+  if (/[?&]job=/.test(location.search) && DIFF_PATH.test(location.pathname)) {
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
+})();

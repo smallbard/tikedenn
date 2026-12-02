@@ -3,6 +3,7 @@ mod api;
 mod auth;
 mod board;
 mod db;
+mod diff_jobs;
 mod files;
 mod git_diff;
 mod highlight;
@@ -149,6 +150,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/markdown", post(markdown::preview))
         .route("/tasks/{id}/edit", get(board::edit_task_page))
         .route("/tasks/{id}/diff", get(git_diff::task_diff_page))
+        .route("/tasks/{id}/diff/jobs", post(git_diff::start_diff_job))
+        .route("/tasks/{id}/diff/jobs/{job}", get(git_diff::diff_job_status))
+        .route("/tasks/{id}/diff/jobs/{job}/cancel", post(git_diff::cancel_diff_job))
         .route("/tasks/{id}", post(board::update_task))
         .route("/tasks/{id}/move", post(board::move_task))
         .route("/tasks/{id}/delete", post(board::delete_task))

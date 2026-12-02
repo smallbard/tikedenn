@@ -580,3 +580,37 @@ tr.q-detail > td { background: var(--panel); padding: 0.2rem 0.8rem 0.9rem; }
 .dup-head { margin-top: 0.4rem; font-size: 0.85rem; }
 /* Lignes visées depuis un tableau de qualité */
 .diff > span.flash { box-shadow: inset 3px 0 0 #e0a95e; background-color: rgba(224, 169, 94, 0.18); }
+
+/* Fenêtre de progression du calcul d'un diff. */
+dialog.progress-dialog {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.25rem 1.5rem;
+  width: min(26rem, 90vw);
+}
+dialog.progress-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+.progress-dialog h3 { margin: 0 0 0.9rem; font-size: 1.05rem; }
+.progress {
+  height: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.progress-bar { height: 100%; width: 0; background: var(--accent); transition: width 0.3s ease; }
+.progress-info {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0.6rem 0 1rem;
+}
+.progress-actions { display: flex; justify-content: flex-end; }
+.progress-dialog button.cancel {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+}

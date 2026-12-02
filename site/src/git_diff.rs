@@ -5,6 +5,7 @@
 //! (`quality.rs`), « Security (SAST) » (`sast.rs`) et le diff lui-même.
 
 use crate::auth::CurrentUser;
+use crate::diff_jobs::{self, Progress, Registry, Stage};
 use crate::highlight;
 use crate::quality::{self, QualityReport};
 use crate::sast;
@@ -14,14 +15,17 @@ use crate::web::{render, AppResult};
 use crate::AppState;
 use askama::Template;
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
+    Json,
 };
+use serde::Deserialize;
+use serde_json::json;
 use git2::{Cred, DiffFlags, FetchOptions, FetchPrune, Oid, Patch, RemoteCallbacks, Repository, TreeWalkMode, TreeWalkResult};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Une ligne d'un diff unifié.
 pub struct DiffLine {
@@ -264,7 +268,7 @@ fn fill_excerpts(
 }
 
 /// Diff calculé : base utilisée, fichiers, rapport de qualité.
-struct BranchDiff {
+pub struct BranchDiff {
     base: String,
     /// Commit de la branche affiché (figé si la revue l'approuve).
     head: String,
@@ -315,7 +319,12 @@ fn open_cache(path: &std::path::Path, repo_url: &str) -> Result<Repository, Stri
 /// privés GitHub/GitLab/Gitea). Le fetch est refait à chaque fois (et doit
 /// réussir) : le cache ne donne jamais accès à un dépôt privé sans token
 /// valide. L'appelant tient le verrou du projet (`project_lock`).
-fn fetch_cache(project_id: i64, repo_url: &str, token: &str) -> Result<Repository, String> {
+fn fetch_cache(
+    project_id: i64,
+    repo_url: &str,
+    token: &str,
+    progress: Option<&Progress>,
+) -> Result<Repository, String> {
     let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
     {
         let mut remote = repo
@@ -323,19 +332,34 @@ fn fetch_cache(project_id: i64, repo_url: &str, token: &str) -> Result<Repositor
             .map_err(|e| format!("Could not open the remote: {e}"))?;
         let mut opts = FetchOptions::new();
         opts.prune(FetchPrune::On);
+        let mut cbs = RemoteCallbacks::new();
         if is_http_url(repo_url) && !token.is_empty() {
             let tok = token.to_string();
-            let mut cbs = RemoteCallbacks::new();
             // N'importe quel pseudo fonctionne avec les tokens GitHub / GitLab / Gitea ;
             // le token sert de mot de passe (basic auth https).
             cbs.credentials(move |_url, _username, _allowed_types| {
                 Cred::userpass_plaintext("x-access-token", &tok)
             });
-            opts.remote_callbacks(cbs);
         }
+        if let Some(progress) = progress {
+            // Avancement du téléchargement (objets reçus puis deltas
+            // indexés) ; renvoyer false interrompt le fetch.
+            cbs.transfer_progress(move |stats| {
+                let total = stats.total_objects() + stats.total_deltas();
+                if total > 0 {
+                    let done = stats.received_objects() + stats.indexed_deltas();
+                    progress.set(Stage::Fetching, done as f32 / total as f32);
+                }
+                !progress.is_cancelled()
+            });
+        }
+        opts.remote_callbacks(cbs);
         remote
             .fetch(&["+refs/heads/*:refs/remotes/origin/*"], Some(&mut opts), None)
-            .map_err(|e| format!("Could not fetch {repo_url}: {e}"))?;
+            .map_err(|e| match progress {
+                Some(p) if p.is_cancelled() => diff_jobs::CANCELLED.to_string(),
+                _ => format!("Could not fetch {repo_url}: {e}"),
+            })?;
     }
     Ok(repo)
 }
@@ -345,7 +369,7 @@ fn fetch_cache(project_id: i64, repo_url: &str, token: &str) -> Result<Repositor
 pub fn branch_head(project_id: i64, repo_url: &str, branch: &str, token: &str) -> Result<String, String> {
     let lock = project_lock(project_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = fetch_cache(project_id, repo_url, token)?;
+    let repo = fetch_cache(project_id, repo_url, token, None)?;
     let (_, head) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
         .ok_or_else(|| format!("Branch '{branch}' not found in the repository (not pushed yet?)."))?;
     Ok(head.id().to_string())
@@ -355,16 +379,18 @@ pub fn branch_head(project_id: i64, repo_url: &str, branch: &str, token: &str) -
 /// depuis son point de divergence avec la branche de base (`base_pref`, ou
 /// main puis master) — comme la vue « three-dot » des forges.
 /// Renvoie (nom de la base, commit de la branche, fichiers).
-fn compute_branch_diff(
-    project_id: i64,
-    repo_url: &str,
-    branch: &str,
-    base_pref: &str,
-    token: &str,
-) -> Result<BranchDiff, String> {
-    let lock = project_lock(project_id);
+/// `progress` est tenu à jour à chaque étape et consulté pour l'annulation
+/// (fetch interrompu, puis vérification entre deux fichiers ou étapes).
+fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<BranchDiff, String> {
+    let DiffParams { project_id, repo_url, branch, base_pref, token } = params;
+    let (repo_url, branch, base_pref) = (repo_url.as_str(), branch.as_str(), base_pref.as_str());
+    let lock = project_lock(*project_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = fetch_cache(project_id, repo_url, token)?;
+    progress.check()?;
+    progress.set(Stage::Fetching, 0.0);
+    let repo = fetch_cache(*project_id, repo_url, token, Some(progress))?;
+    progress.check()?;
+    progress.set(Stage::Diffing, 0.0);
     let preferred = format!("refs/remotes/origin/{base_pref}");
     let bases: Vec<(&str, &str)> = if base_pref.is_empty() {
         vec![("main", "refs/remotes/origin/main"), ("master", "refs/remotes/origin/master")]
@@ -406,7 +432,10 @@ fn compute_branch_diff(
     // Nouvelle version et lignes ajoutées des fichiers modifiés : extraits de
     // code des lignes dépliées des onglets de qualité.
     let mut sources: HashMap<String, (String, HashSet<usize>)> = HashMap::new();
+    let total = diff.deltas().len().max(1);
     for (idx, delta) in diff.deltas().enumerate() {
+        progress.check()?;
+        progress.set(Stage::Diffing, idx as f32 / total as f32);
         let path = delta
             .new_file()
             .path()
@@ -455,20 +484,85 @@ fn compute_branch_diff(
             lines,
         });
     }
+    progress.check()?;
+    progress.set(Stage::Quality, 0.0);
     let (others, truncated) = quality_corpus(&repo, &head_tree, &changed);
     let mut quality = quality::analyze(&changed, &others, truncated);
+    progress.check()?;
+    progress.set(Stage::Security, 0.0);
     (quality.findings, quality.findings_total) = sast::scan(&sast_input);
     fill_excerpts(&mut quality, &sources, &others);
+    progress.set(Stage::Done, 1.0);
     Ok(BranchDiff { base, head, files, quality })
+}
+
+/// Ce qu'il faut pour calculer le diff d'une tâche.
+struct DiffParams {
+    project_id: i64,
+    repo_url: String,
+    branch: String,
+    base_pref: String,
+    token: String,
+}
+
+/// Paramètres du diff de la tâche, ou l'erreur à afficher (statut, message)
+/// si la tâche n'a pas de branche ou de dépôt valides.
+fn diff_params(task: &TaskRow) -> Result<DiffParams, (StatusCode, &'static str)> {
+    let branch = task.branch.trim().to_string();
+    if branch.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "No branch associated with this task. Edit the task to set a branch.",
+        ));
+    }
+    if !is_safe_branch(&branch) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "Invalid branch name."));
+    }
+    let Some(project) = task.project.as_ref() else {
+        return Err((StatusCode::NOT_FOUND, "This task has no project — the diff needs a git repository."));
+    };
+    let repo_url = project.git_repo.trim().to_string();
+    if !is_safe_repo_url(&repo_url) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "The project has no valid git repository."));
+    }
+    Ok(DiffParams {
+        project_id: project.id,
+        repo_url,
+        branch,
+        base_pref: project.default_branch.trim().to_string(),
+        token: project.token.trim().to_string(),
+    })
+}
+
+/// Calcul du diff hors des threads du runtime async (fetch réseau + diff
+/// bloquants).
+async fn compute_blocking(params: DiffParams, progress: Arc<Progress>) -> Result<BranchDiff, String> {
+    tokio::task::spawn_blocking(move || compute_branch_diff(&params, &progress))
+        .await
+        .unwrap_or_else(|e| Err(format!("Diff task failed: {e}")))
+}
+
+/// Calculs de diff lancés depuis la fenêtre de progression.
+fn jobs() -> &'static Registry<Result<BranchDiff, String>> {
+    static JOBS: OnceLock<Registry<Result<BranchDiff, String>>> = OnceLock::new();
+    JOBS.get_or_init(Registry::default)
+}
+
+#[derive(Deserialize)]
+pub struct DiffQuery {
+    /// Calcul déjà fait par la fenêtre de progression.
+    job: Option<String>,
 }
 
 /// Page du diff entre la branche de la tâche et la branche de base, avec le
 /// panneau de revue (approuver / demander des modifications) si la tâche
-/// attend une revue.
+/// attend une revue. Avec `?job=`, reprend le diff calculé en arrière-plan
+/// (sinon, ou s'il n'est plus disponible, le calcule).
 pub async fn task_diff_page(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<i64>,
+    Query(q): Query<DiffQuery>,
 ) -> AppResult {
     // Connexion rendue au pool avant le clone (qui peut durer).
     let task = fetch_one_task(&*state.conn()?, user.id, id)?;
@@ -492,33 +586,15 @@ pub async fn task_diff_page(
         resp
     };
 
-    let branch = task.branch.trim().to_string();
-    if branch.is_empty() {
-        let msg = "No branch associated with this task. Edit the task to set a branch.";
-        return Ok(page(task, StatusCode::NOT_FOUND, Err(msg.into())));
-    }
-    if !is_safe_branch(&branch) {
-        return Ok(page(task, StatusCode::UNPROCESSABLE_ENTITY, Err("Invalid branch name.".into())));
-    }
-    let Some(project) = task.project.as_ref() else {
-        let msg = "This task has no project — the diff needs a git repository.";
-        return Ok(page(task, StatusCode::NOT_FOUND, Err(msg.into())));
+    let params = match diff_params(&task) {
+        Ok(p) => p,
+        Err((status, msg)) => return Ok(page(task, status, Err(msg.into()))),
     };
-    let repo_url = project.git_repo.trim().to_string();
-    if !is_safe_repo_url(&repo_url) {
-        let msg = "The project has no valid git repository.";
-        return Ok(page(task, StatusCode::UNPROCESSABLE_ENTITY, Err(msg.into())));
-    }
-    let token = project.token.trim().to_string();
-    let base_pref = project.default_branch.trim().to_string();
-    let project_id = project.id;
-
-    // Fetch réseau + diff : bloquant, donc hors des threads du runtime async.
-    let result = tokio::task::spawn_blocking(move || {
-        compute_branch_diff(project_id, &repo_url, &branch, &base_pref, &token)
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("Diff task failed: {e}")));
+    let done = q.job.as_deref().and_then(|job| jobs().take(job, user.id, task.id));
+    let result = match done {
+        Some(r) => r,
+        None => compute_blocking(params, Arc::new(Progress::default())).await,
+    };
     // Commentaires de revue déjà posés sur les éléments de qualité.
     let result = match result {
         Ok(mut d) => {
@@ -529,4 +605,48 @@ pub async fn task_diff_page(
     };
     let status = if result.is_ok() { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR };
     Ok(page(task, status, result))
+}
+
+/// Lance le calcul du diff en arrière-plan : `{"job": id}`, ou `{"job":
+/// null}` si la tâche n'a pas de diff possible (la page affiche alors
+/// l'erreur directement).
+pub async fn start_diff_job(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+) -> AppResult {
+    let task = fetch_one_task(&*state.conn()?, user.id, id)?;
+    let Ok(params) = diff_params(&task) else {
+        return Ok(Json(json!({ "job": null })).into_response());
+    };
+    let (job_id, job) = jobs().start(user.id, task.id);
+    tokio::spawn(async move {
+        let result = compute_blocking(params, job.progress.clone()).await;
+        job.finish(result);
+    });
+    Ok(Json(json!({ "job": job_id })).into_response())
+}
+
+/// Avancement d'un calcul : étape, pourcentage, terminé ou non. 404 si le
+/// calcul est inconnu (expiré, annulé ou d'un autre utilisateur).
+pub async fn diff_job_status(
+    Extension(user): Extension<CurrentUser>,
+    Path((id, job)): Path<(i64, String)>,
+) -> Response {
+    let Some(job) = jobs().get(&job, user.id, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let done = job.is_done();
+    let stage = if done { Stage::Done } else { job.progress.stage() };
+    let percent = if done { 100 } else { job.progress.percent() };
+    Json(json!({ "stage": stage.label(), "percent": percent, "done": done })).into_response()
+}
+
+/// Annule un calcul (bouton Cancel de la fenêtre, ou page quittée).
+pub async fn cancel_diff_job(
+    Extension(user): Extension<CurrentUser>,
+    Path((id, job)): Path<(i64, String)>,
+) -> StatusCode {
+    jobs().cancel(&job, user.id, id);
+    StatusCode::NO_CONTENT
 }

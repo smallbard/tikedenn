@@ -188,8 +188,10 @@ repository, `tkd next` and `tkd list` are limited to the project whose
    (otherwise 15 min) instead of draining the queue; deployments go on.
 4. Deploys approved tasks: `--no-ff` merge of the approved commit (the
    remote branch must still point to it) in a detached worktree, push of
-   the base, `publish <name> --repo <folder>` (the user's clone if it is
-   clean and on the base, otherwise the worktree); the publish log stays
+   the base, `publish <name> --repo <worktree>` (always the deployment
+   worktree, at the pushed commit: the user's clone is never touched; a
+   publish failure after the push is reported as "merged and pushed, publish
+   failed", not as a failed deploy); the publish log stays
    local (`tkd logs <id> --deploy`), only the outcome goes to the task. Merge conflict: the rebase is handed to the agent (task
    worktree, reset to the approved branch), checked by the worker (the pushed
    branch must contain the base; it pushes a local unpushed rebase itself),

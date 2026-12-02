@@ -11,6 +11,7 @@ use crate::git::{self, base_branch, find_local_repo, git, remote_branch_exists};
 use crate::render::task_markdown;
 use crate::taskenv;
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -43,11 +44,22 @@ pub struct Ctx {
     /// Travail des agents suspendu jusqu'à cette heure (limite d'utilisation
     /// atteinte, agent qui échoue aussitôt lancé).
     pub pause: Arc<Mutex<Option<SystemTime>>>,
+    /// Tâches en cours dont l'état doit être revérifié sans attendre (la
+    /// boucle les a reprises dans la file alors qu'un agent y travaille).
+    recheck: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Ctx {
     pub fn new(cfg: Config, client: Client, claimer: String) -> Ctx {
-        Ctx { cfg, client, claimer, pause: Arc::new(Mutex::new(None)) }
+        Ctx { cfg, client, claimer, pause: Arc::new(Mutex::new(None)), recheck: Arc::default() }
+    }
+
+    fn request_recheck(&self, id: i64) {
+        self.recheck.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+    }
+
+    fn take_recheck(&self, id: i64) -> bool {
+        self.recheck.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)
     }
 
     fn pause_until(&self, until: SystemTime) {
@@ -201,12 +213,60 @@ pub(crate) enum Outcome {
     TimedOut,
     /// La tâche a été reprise par un humain ou un autre agent.
     Lost(String),
+    /// La tâche a quitté l'état de travail autrement que vers la revue
+    /// (remise en todo / draft, supprimée…) : agent arrêté, worktree conservé.
+    Stopped(String),
+}
+
+/// Intervalle de vérification de l'état de la tâche pendant que l'agent travaille.
+const STATUS_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Intervalle de la boucle de surveillance de l'agent.
+const WATCH_TICK: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
+
+fn last_log_id(task: &TaskDetail) -> i64 {
+    task.log.iter().map(|l| l.id).max().unwrap_or(0)
+}
+
+/// Déplacement de la tâche, depuis l'entrée `baseline` du journal, vers un
+/// autre état que `status` (celui de l'exécution) ou la revue (soumission par
+/// l'agent) : la raison d'arrêter l'agent. Le journal plutôt que l'état
+/// courant : la tâche remise en todo peut déjà avoir été reprise (de nouveau
+/// en cours, à nous).
+fn left_since(task: &TaskDetail, status: &str, baseline: i64) -> Option<String> {
+    task.log.iter().filter(|l| l.id > baseline && l.kind == "move").find_map(|l| {
+        let to = l.body.rsplit(" → ").next().unwrap_or("").trim();
+        (to != status && to != "review").then(|| format!("the task was moved ({}) by {}", l.body, l.author))
+    })
+}
+
+/// Comme `left_since`, d'après le serveur ; une erreur réseau n'arrête rien.
+fn task_left(ctx: &Ctx, id: i64, status: &str, baseline: i64) -> Option<String> {
+    match ctx.client.task(id) {
+        Ok(t) => left_since(&t, status, baseline),
+        Err(e) if status_of(&e) == Some(404) => Some("the task was deleted".into()),
+        Err(_) => None,
+    }
+}
+
+/// Arrête l'agent proprement : SIGTERM, puis SIGKILL après 10 s.
+fn stop_child(child: &mut std::process::Child) {
+    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).stderr(Stdio::null()).status();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Lance l'agent dans `wt` avec la consigne `prompt` (journal
 /// `task-<id>-…`, annoncé dans le journal de la tâche par `announce`) et
 /// attend sa fin. Le bail est renouvelé tant que la tâche reste dans l'état
-/// `status` ; si quelqu'un d'autre la reprend, l'agent est arrêté.
+/// `status` ; si quelqu'un d'autre la reprend, ou si elle quitte cet état
+/// autrement que vers la revue, l'agent est arrêté (le worktree reste).
 pub(crate) fn run_agent(
     ctx: &Ctx,
     agent: &str,
@@ -221,6 +281,8 @@ pub(crate) fn run_agent(
         .map(|a| a.replace("{prompt}", prompt))
         .collect();
     let (log_path, log) = log_file(&ctx.cfg, &format!("task-{id}"))?;
+    // Les déplacements postérieurs de la tâche arrêtent l'agent.
+    let baseline = last_log_id(&ctx.client.task(id)?);
     ctx.client.comment(
         id,
         &format!("{announce} (log: {}).", log_path.display()),
@@ -287,6 +349,7 @@ pub(crate) fn run_agent(
     let timeout = Duration::from_secs(ctx.cfg.worker.agent_timeout_minutes * 60);
     let renew_every = Duration::from_secs(CLAIM_TTL_MINUTES as u64 * 60 / 3);
     let (start, mut last_renew, mut renewing) = (Instant::now(), Instant::now(), true);
+    let mut last_check = Instant::now();
     let outcome = loop {
         if let Some(status) = child.try_wait()? {
             break Outcome::Exited(status);
@@ -296,29 +359,52 @@ pub(crate) fn run_agent(
             let _ = child.wait();
             break Outcome::TimedOut;
         }
+        // Vérification périodique, ou immédiate si la boucle du worker vient
+        // de reprendre la tâche dans la file.
+        if ctx.take_recheck(id) || last_check.elapsed() > STATUS_CHECK_EVERY {
+            last_check = Instant::now();
+            if let Some(reason) = task_left(ctx, id, status, baseline) {
+                stop_child(&mut child);
+                break Outcome::Stopped(reason);
+            }
+        }
         if renewing && last_renew.elapsed() > renew_every {
             last_renew = Instant::now();
             if let Err(e) = ctx.client.claim(id, Some(CLAIM_TTL_MINUTES), Some(status)) {
                 match status_of(&e) {
                     Some(404) | Some(409) => {
-                        // Soumise par l'agent (a changé d'état) : on arrête de
-                        // renouveler ; reprise par quelqu'un d'autre : on arrête l'agent.
+                        // Soumise par l'agent (passée en revue) : on arrête de
+                        // renouveler ; reprise par quelqu'un d'autre, remise en
+                        // todo / draft, supprimée : on arrête l'agent.
                         renewing = false;
-                        let current = ctx.client.task(id).ok();
-                        let taken = current.as_ref().map_or(true, |t| {
-                            t.summary.status == status && t.summary.claimed_by.as_deref() != Some(&ctx.claimer)
-                        });
-                        if taken {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break Outcome::Lost(e.to_string());
+                        let current = ctx.client.task(id);
+                        let stop = match &current {
+                            Ok(t) if t.summary.status == status && t.summary.claimed_by.as_deref() != Some(&ctx.claimer) => {
+                                Some(Outcome::Lost(e.to_string()))
+                            }
+                            Ok(t) => left_since(t, status, baseline).map(Outcome::Stopped),
+                            Err(e2) if status_of(e2) == Some(404) => Some(Outcome::Stopped("the task was deleted".into())),
+                            Err(_) => Some(Outcome::Lost(e.to_string())),
+                        };
+                        if let Some(outcome) = stop {
+                            stop_child(&mut child);
+                            break outcome;
                         }
                     }
                     _ => eprintln!("[#{id}] could not renew the claim: {e}"),
                 }
             }
         }
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(WATCH_TICK);
+    };
+    // Agent arrêté de lui-même alors que la tâche avait quitté son état :
+    // pas de filet de sécurité (passage en revue) sur un travail abandonné.
+    let outcome = match outcome {
+        Outcome::Exited(_) | Outcome::TimedOut => match task_left(ctx, id, status, baseline) {
+            Some(reason) => Outcome::Stopped(reason),
+            None => outcome,
+        },
+        other => other,
     };
 
     // Processus laissés par l'agent (serveurs de test…) : arrêtés, puis
@@ -379,9 +465,24 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     };
     let started = Instant::now();
     let (outcome, log_path, limit) = run_agent(ctx, agent, id, &wt, &prompt, "progress", &announce)?;
-    if let Outcome::Lost(reason) = &outcome {
-        println!("[#{id}] stopped: the task was taken over ({reason}).");
-        return Ok(());
+    match &outcome {
+        Outcome::Lost(reason) => {
+            println!("[#{id}] stopped: the task was taken over ({reason}).");
+            return Ok(());
+        }
+        // Worktree conservé ; si la tâche a été reprise dans la file (de
+        // nouveau en cours, à nous), `interrupted_tasks` relance l'agent au
+        // tour suivant, une fois celui-ci terminé.
+        Outcome::Stopped(reason) => {
+            println!("[#{id}] agent stopped: {reason}.");
+            let _ = ctx.client.comment(
+                id,
+                &format!("The worker stopped {agent}: {reason}. The worktree is kept ({}).", wt.display()),
+                "comment",
+            );
+            return Ok(());
+        }
+        Outcome::Exited(_) | Outcome::TimedOut => {}
     }
     // Filet de sécurité : les commits non poussés partent sur la branche de
     // la tâche (jamais sur la base).
@@ -394,7 +495,7 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
         let what = match &outcome {
             Outcome::Exited(s) => format!("exited ({s})"),
             Outcome::TimedOut => format!("was stopped after {} minutes", ctx.cfg.worker.agent_timeout_minutes),
-            Outcome::Lost(_) => unreachable!(),
+            Outcome::Lost(_) | Outcome::Stopped(_) => unreachable!(),
         };
         let mut note = format!("The agent ({agent}) {what} without submitting the task for review.");
         match pushed {
@@ -467,6 +568,29 @@ fn spawn_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: 
             }
         }
     }))
+}
+
+/// Lance une tâche prise en charge, sauf si un agent y travaille déjà dans
+/// ce worker (remise en todo puis reprise dans la file, bail expiré après
+/// des erreurs réseau) : pas de deuxième agent dans le même worktree,
+/// l'agent en cours revérifie l'état de la tâche. Renvoie vrai si lancée.
+fn start_task(
+    ctx: &Ctx,
+    agents: &mut Vec<(i64, JoinHandle<()>)>,
+    agent: &str,
+    task: TaskDetail,
+    project: Project,
+    repo: PathBuf,
+    resumed: bool,
+) -> bool {
+    let id = task.summary.id;
+    if agents.iter().any(|(a, _)| *a == id) {
+        println!("[#{id}] claimed again while its agent is still running: no second agent, checking the task.");
+        ctx.request_recheck(id);
+        return false;
+    }
+    agents.push(spawn_task(ctx, agent, task, project, repo, resumed));
+    true
 }
 
 /// Marqueur local d'une tâche en cours (`<work_dir>/running/task-<id>`,
@@ -697,7 +821,7 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
                         claimed = true;
                         println!("[#{id}] resuming an interrupted task.");
                         let agent = project_agent(&project, &opts.agent).to_string();
-                        agents.push(spawn_task(&ctx, &agent, task, project, repo, true));
+                        start_task(&ctx, &mut agents, &agent, task, project, repo, true);
                     }
                     Err(e) => eprintln!("[#{id}] could not resume the task: {e:#}"),
                 }
@@ -713,7 +837,9 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
                     match local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) {
                         Some((project, repo)) => {
                             let agent = project_agent(project, &opts.agent);
-                            agents.push(spawn_task(&ctx, agent, task, project.clone(), repo.clone(), false))
+                            if !start_task(&ctx, &mut agents, agent, task, project.clone(), repo.clone(), false) {
+                                break;
+                            }
                         }
                         None => break,
                     }
@@ -782,5 +908,207 @@ mod tests {
         let _ = other.kill();
         let _ = other.wait();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use tikedenn_common::api::{LogEntry, TaskSummary};
+
+    const ME: &str = "olivier/claude";
+
+    fn entry(id: i64, author: &str, kind: &str, body: &str) -> LogEntry {
+        LogEntry { id, author: author.into(), agent: None, kind: kind.into(), body: body.into(), created_at: String::new() }
+    }
+
+    fn task(id: i64, status: &str, log: Vec<LogEntry>) -> TaskDetail {
+        TaskDetail {
+            summary: TaskSummary {
+                id,
+                title: "Fake".into(),
+                status: status.into(),
+                priority: 0,
+                project_id: Some(1),
+                project: None,
+                branch: format!("task/{id}"),
+                claimed_by: Some(ME.into()),
+                claimed_until: None,
+                claim_active: true,
+                blocked_by: vec![],
+                updated_at: String::new(),
+            },
+            description: String::new(),
+            acceptance: String::new(),
+            created_by: None,
+            created_at: String::new(),
+            depends_on: vec![],
+            repo: None,
+            files: vec![],
+            log,
+        }
+    }
+
+    /// Serveur Tikedenn factice pour une tâche : fiche, renouvellement du
+    /// bail (refusé hors de `progress` ou si un autre la détient), commentaires.
+    fn fake_server(state: Arc<Mutex<TaskDetail>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                let mut t = state.lock().unwrap();
+                let (code, out) = if method == "POST" && path.ends_with("/claim") {
+                    if t.summary.status == "progress" && t.summary.claimed_by.as_deref() == Some(ME) {
+                        (200, serde_json::to_string(&*t).unwrap())
+                    } else {
+                        (409, r#"{"error":"The task is no longer in progress."}"#.to_string())
+                    }
+                } else if method == "POST" && path.ends_with("/comments") {
+                    let next = last_log_id(&t) + 1;
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    t.log.push(entry(next, ME, "comment", &text));
+                    (200, "{}".to_string())
+                } else if method == "GET" {
+                    (200, serde_json::to_string(&*t).unwrap())
+                } else {
+                    (404, r#"{"error":"not found"}"#.to_string())
+                };
+                drop(t);
+                let mut stream = stream;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        url
+    }
+
+    /// Contexte de worker relié au serveur factice, l'agent étant `script` (sh).
+    fn fake_ctx(name: &str, url: String, script: &str) -> (Ctx, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tkd-worker-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wt = dir.join("worktree");
+        std::fs::create_dir_all(&wt).unwrap();
+        let mut cfg = Config { url, token: "t".into(), ..Config::default() };
+        cfg.worker.work_dir = dir.to_string_lossy().into_owned();
+        cfg.worker.claude_command = ["sh", "-c", script, "fake-agent", "{prompt}"].map(String::from).to_vec();
+        let client = Client::new(&cfg).unwrap();
+        (Ctx::new(cfg, client, ME.into()), wt)
+    }
+
+    fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn moves_after_the_baseline_other_than_review_stop_the_agent() {
+        let mut t = task(1, "progress", vec![entry(1, ME, "move", "todo → progress")]);
+        assert_eq!(left_since(&t, "progress", 1), None);
+        // Soumission par l'agent : pas un abandon.
+        t.log.push(entry(2, ME, "move", "progress → review"));
+        assert_eq!(left_since(&t, "progress", 1), None);
+        // Remise en todo puis reprise : vu dans le journal même si la tâche
+        // est de nouveau en cours.
+        t.log.push(entry(3, "admin", "move", "review → todo"));
+        t.log.push(entry(4, ME, "move", "todo → progress"));
+        assert!(left_since(&t, "progress", 1).unwrap().contains("review → todo"));
+        assert_eq!(left_since(&t, "progress", 3), None);
+        assert!(left_since(&task(2, "draft", vec![entry(5, "admin", "move", "progress → draft")]), "progress", 0).is_some());
+    }
+
+    #[test]
+    fn a_task_claimed_again_never_gets_a_second_agent() {
+        let (ctx, _) = fake_ctx("dedupe", "http://127.0.0.1:9".into(), "exit 0");
+        let busy = Arc::new(std::sync::Barrier::new(2));
+        let b = busy.clone();
+        let mut agents = vec![(7, thread::spawn(move || {
+            b.wait();
+        }))];
+        let project = Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: String::new(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        for resumed in [false, true] {
+            assert!(!start_task(&ctx, &mut agents, "claude", task(7, "progress", vec![]), project.clone(), PathBuf::new(), resumed));
+            assert_eq!(agents.len(), 1);
+            // L'agent en cours revérifie l'état de la tâche.
+            assert!(ctx.take_recheck(7));
+        }
+        busy.wait();
+        let _ = agents.pop().unwrap().1.join();
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn the_agent_stops_when_the_task_goes_back_to_todo_even_if_claimed_again() {
+        let state = Arc::new(Mutex::new(task(42, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, wt) = fake_ctx("todo", fake_server(state.clone()), "exec sleep 60");
+        let (ctx2, wt2) = (ctx.clone(), wt.clone());
+        let run = thread::spawn(move || run_agent(&ctx2, "claude", 42, &wt2, "do it", "progress", "Worker started claude"));
+        wait_for("the agent to start", || state.lock().unwrap().log.iter().any(|l| l.body.contains("Worker started")));
+        // Un humain remet la tâche en todo ; la boucle du worker la reprend
+        // aussitôt (de nouveau en cours, à nous) et demande une vérification.
+        {
+            let mut t = state.lock().unwrap();
+            let n = last_log_id(&t);
+            t.log.push(entry(n + 1, "admin", "move", "progress → todo"));
+            t.log.push(entry(n + 2, ME, "move", "todo → progress"));
+        }
+        let asked = Instant::now();
+        ctx.request_recheck(42);
+        let (outcome, _, _) = run.join().unwrap().unwrap();
+        match outcome {
+            Outcome::Stopped(reason) => assert!(reason.contains("progress → todo"), "{reason}"),
+            _ => panic!("the agent should have been stopped"),
+        }
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        assert!(wt.exists(), "the worktree is kept");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn the_agent_goes_on_when_its_expired_lease_is_claimed_again() {
+        let state = Arc::new(Mutex::new(task(43, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, wt) = fake_ctx("lease", fake_server(state.clone()), "sleep 1; echo done");
+        let (ctx2, wt2) = (ctx.clone(), wt.clone());
+        let run = thread::spawn(move || run_agent(&ctx2, "claude", 43, &wt2, "do it", "progress", "Worker started claude"));
+        wait_for("the agent to start", || state.lock().unwrap().log.iter().any(|l| l.body.contains("Worker started")));
+        // Bail expiré repris par le même worker : aucun déplacement, l'agent continue.
+        {
+            let mut t = state.lock().unwrap();
+            let n = last_log_id(&t);
+            t.log.push(entry(n + 1, ME, "claim", "Claimed by olivier/claude (30 min lease)"));
+        }
+        ctx.request_recheck(43);
+        let (outcome, _, _) = run.join().unwrap().unwrap();
+        assert!(matches!(outcome, Outcome::Exited(s) if s.success()));
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 }

@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 use git2::{Cred, DiffFlags, FetchOptions, FetchPrune, Oid, Patch, RemoteCallbacks, Repository, TreeWalkMode, TreeWalkResult};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Une ligne d'un diff unifié.
@@ -360,10 +360,56 @@ pub struct BranchDiff {
 
 /// Répertoire des clones en cache (un dépôt nu par projet), réutilisés d'un
 /// affichage de diff à l'autre : seul un `fetch` incrémental est refait.
-fn cache_root() -> PathBuf {
-    std::env::var("GIT_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("tikedenn-git-cache"))
+/// Fixé au démarrage par `init_cache_root`.
+static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+fn cache_root() -> Result<&'static FsPath, String> {
+    CACHE_ROOT.get().map(PathBuf::as_path).ok_or_else(|| "The git cache directory is not initialized.".into())
+}
+
+/// Choisit et prépare le répertoire du cache git : `GIT_CACHE_DIR`, sinon
+/// `git-cache` à côté de la base `app_db`. Jamais sous `/tmp` par défaut : un
+/// autre utilisateur local pourrait y créer le chemin avant le service.
+pub fn init_cache_root(app_db: &FsPath) -> std::io::Result<PathBuf> {
+    let root = match std::env::var_os("GIT_CACHE_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => default_cache_root(app_db),
+    };
+    prepare_private_dir(&root)?;
+    Ok(CACHE_ROOT.get_or_init(|| root).clone())
+}
+
+/// `git-cache` dans le répertoire de la base.
+fn default_cache_root(app_db: &FsPath) -> PathBuf {
+    match app_db.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("git-cache"),
+        _ => PathBuf::from("git-cache"),
+    }
+}
+
+/// Crée `dir` en 0700 (parents créés au besoin) ou vérifie celui qui existe :
+/// un vrai répertoire (pas un lien symbolique) dont on est propriétaire —
+/// le `chmod` 0700 échoue sinon — et que personne d'autre ne peut lire.
+fn prepare_private_dir(dir: &FsPath) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory (symbolic link or file)",
+            dir.display()
+        )));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot restrict {} to mode 0700 (not its owner?): {e}", dir.display()))
+    })
 }
 
 /// Verrou par projet : deux diffs simultanés ne fetchent pas le même cache.
@@ -424,7 +470,7 @@ fn fetch_error(repo_url: &str, e: &git2::Error, deadline_hit: bool) -> DiffError
 
 /// Ouvre (ou crée) le dépôt nu en cache du projet, avec `origin` pointant
 /// vers `repo_url`.
-fn open_cache(path: &std::path::Path, repo_url: &str) -> Result<Repository, String> {
+fn open_cache(path: &FsPath, repo_url: &str) -> Result<Repository, String> {
     let repo = match Repository::open_bare(path) {
         Ok(r) => r,
         Err(_) => {
@@ -464,7 +510,7 @@ fn fetch_cache(
     crate::repo_guard::check_repo_host_blocking(repo_url)
         .map_err(|m| DiffError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
     init_git_timeouts();
-    let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
+    let repo = open_cache(&cache_root()?.join(format!("project-{project_id}")), repo_url)?;
     {
         let mut remote = repo
             .find_remote("origin")
@@ -860,6 +906,36 @@ pub async fn cancel_diff_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_cache_root_is_next_to_the_database() {
+        assert_eq!(default_cache_root(FsPath::new("/srv/data/app.sqlite")), PathBuf::from("/srv/data/git-cache"));
+        assert_eq!(default_cache_root(FsPath::new("app.sqlite")), PathBuf::from("git-cache"));
+    }
+
+    #[test]
+    fn private_dir_is_created_0700_and_symlinks_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("tkd-git-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("data/git-cache");
+        prepare_private_dir(&dir).unwrap();
+        let mode = |p: &FsPath| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        // Répertoire existant trop ouvert : ramené à 0700.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        prepare_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        // Lien symbolique (squatting) : refusé, la cible n'est pas touchée.
+        let target = base.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(prepare_private_dir(&link).is_err());
+        assert_eq!(mode(&target), 0o755);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn display_limits() {

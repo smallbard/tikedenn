@@ -593,6 +593,8 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
     let mut display_left = DIFF_TOTAL_MAX_BYTES;
     let mut changed: Vec<quality::Changed> = vec![];
     let mut sast_input: Vec<sast::AddedLines> = vec![];
+    // Fichiers trop gros pour être analysés (signalés dans la carte SAST).
+    let mut too_large_files: Vec<sast::SkippedItem> = vec![];
     // Nouvelle version et lignes ajoutées des fichiers modifiés : extraits de
     // code des lignes dépliées des onglets de qualité.
     let mut sources: HashMap<String, (String, HashSet<usize>)> = HashMap::new();
@@ -634,6 +636,9 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
             patch_lines(&patch, &Colored::default(), false)?
         } else {
             let (_, adds, dels) = patch.line_stats().map_err(|e| format!("Could not count the diff lines: {e}"))?;
+            if adds > 0 {
+                too_large_files.push(sast::SkippedItem { path: path.clone(), file_index: files.len(), line: 0 });
+            }
             files.push(DiffFile { path, added: adds, deleted: dels, binary: false, generated, too_large, lines: vec![] });
             continue;
         };
@@ -671,7 +676,10 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
     let mut quality = quality::analyze(&changed, &others, truncated);
     progress.check()?;
     progress.set(Stage::Security, 0.0);
-    (quality.findings, quality.findings_total) = sast::scan(&sast_input);
+    (quality.findings, quality.findings_total, quality.sast_skipped) = sast::scan(&sast_input);
+    for item in too_large_files {
+        quality.sast_skipped.add(sast::REASON_TOO_LARGE, true, item);
+    }
     fill_excerpts(&mut quality, &sources, &others);
     progress.set(Stage::Done, 1.0);
     Ok(BranchDiff { base, head, files, quality })

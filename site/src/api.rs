@@ -577,4 +577,33 @@ mod tests {
         let t = op_get_task(&conn, &human(), 1).unwrap();
         assert_eq!(t.approved_sha, "");
     }
+
+    #[test]
+    fn the_task_branch_cannot_be_the_base_branch() {
+        let conn = setup();
+        conn.execute_batch(
+            "INSERT INTO projects (name, default_branch) VALUES ('app', ''), ('lib', 'develop');
+             UPDATE tasks SET project_id = 1 WHERE id = 1;
+             UPDATE tasks SET project_id = 2 WHERE id = 2;",
+        )
+        .unwrap();
+        let a = agent("claude");
+        let rebranch = |b: &str| PatchTask { branch: Some(b.into()), ..Default::default() };
+        // Sans base configurée : main et master ; sinon la base du projet.
+        for (id, b) in [(1, "main"), (1, "master"), (1, "refs/heads/Main"), (2, "develop"), (3, "main")] {
+            for actor in [&a, &human()] {
+                let e = op_patch_task(&conn, actor, id, &rebranch(b)).unwrap_err();
+                assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "#{id} {b}: {}", e.message);
+                assert!(e.message.contains("base branch"), "{}", e.message);
+            }
+        }
+        assert_eq!(op_patch_task(&conn, &a, 2, &rebranch("main")).unwrap().summary.branch, "main");
+        assert_eq!(op_patch_task(&conn, &a, 1, &rebranch("task/1-a")).unwrap().summary.branch, "task/1-a");
+        // Changer de projet revalide la branche avec la base du nouveau projet.
+        let to_lib = PatchTask { project: Some("lib".into()), branch: Some("develop".into()), ..Default::default() };
+        assert!(op_patch_task(&conn, &a, 1, &to_lib).is_err());
+        // Création : même règle.
+        let c = CreateTask { title: "x".into(), project: Some("app".into()), branch: "master".into(), ..Default::default() };
+        assert!(op_create_task(&conn, &a, &c).is_err());
+    }
 }

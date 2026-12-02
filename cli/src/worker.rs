@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tikedenn_common::api::{ClaimNext, Project, TaskDetail};
-use tikedenn_common::{task_branch_name, NO_AGENT};
+use tikedenn_common::{is_base_branch, task_branch_name, NO_AGENT};
 
 /// Bail de prise en charge demandé par le worker (renouvelé au tiers).
 pub const CLAIM_TTL_MINUTES: i64 = 30;
@@ -187,6 +187,10 @@ Machine hygiene (other agents share this machine and its disk):
 /// Prépare le worktree de la tâche (réutilisé s'il existe : reprise après
 /// une demande de modifications).
 pub(crate) fn prepare_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
+    // `worktree add -B` réinitialiserait de force la base locale.
+    if is_base_branch(branch, base) {
+        bail!("Refusing to prepare a worktree on the base branch `{base}`.");
+    }
     if wt.join(".git").exists() {
         // Mise à jour avec ce qui a pu être poussé entre-temps.
         if remote_branch_exists(repo, branch) {
@@ -439,13 +443,16 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     let _marker = RunningMarker::create(&ctx.cfg, id);
     git::fetch(&repo)?;
     let base = base_branch(&repo, &project)?;
-    let branch = if task.summary.branch.is_empty() {
+    let branch = if task.summary.branch.trim().is_empty() {
         let b = task_branch_name(id, &task.summary.title);
         ctx.client.set_branch(id, &b)?;
         b
     } else {
-        task.summary.branch.clone()
+        task.summary.branch.trim().to_string()
     };
+    // Avant toute opération git : l'erreur renvoie la tâche en revue avec
+    // l'explication (`spawn_task`).
+    git::ensure_not_base(&branch, &base, &project)?;
     let wt = task_worktree(&ctx.cfg, &project, id);
     prepare_worktree(&repo, &wt, &branch, &base)?;
     let task = ctx.client.task(id)?;
@@ -541,6 +548,9 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
 /// Pousse les commits du worktree absents du remote. Renvoie vrai si un
 /// push a eu lieu.
 fn push_leftovers(wt: &Path, branch: &str, base: &str) -> Result<bool> {
+    if is_base_branch(branch, base) {
+        bail!("refusing to push to the base branch `{base}` without review");
+    }
     let upstream = if remote_branch_exists(wt, branch) {
         format!("origin/{branch}")
     } else {
@@ -710,7 +720,10 @@ fn gc_worktrees(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64], stuck:
                 let _ = std::fs::remove_dir_all(&wt);
                 let _ = git(repo, &["worktree", "prune"]);
             }
-            if !branch.is_empty() && git::current_branch(repo).as_deref() != Some(branch.as_str()) {
+            // Jamais la branche de base (tâche dont la branche a été mal renseignée).
+            let is_base = is_base_branch(&branch, &project.default_branch)
+                || base_branch(repo, project).is_ok_and(|base| is_base_branch(&branch, &base));
+            if !branch.is_empty() && !is_base && git::current_branch(repo).as_deref() != Some(branch.as_str()) {
                 let _ = git(repo, &["branch", "-D", &branch]);
             }
             if wt.exists() {
@@ -943,6 +956,7 @@ mod tests {
             depends_on: vec![],
             repo: None,
             files: vec![],
+            approved_sha: String::new(),
             log,
         }
     }
@@ -1109,6 +1123,59 @@ mod tests {
         ctx.request_recheck(43);
         let (outcome, _, _) = run.join().unwrap().unwrap();
         assert!(matches!(outcome, Outcome::Exited(s) if s.success()));
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    /// Dépôt `origin` nu avec `main`, et son clone dont le `main` local a un
+    /// commit non poussé.
+    fn repo_with_unpushed_main(dir: &Path) -> (PathBuf, String) {
+        let (origin, clone) = (dir.join("origin.git"), dir.join("clone"));
+        let run = |cwd: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        run(dir, &["init", "--bare", "-q", &origin.to_string_lossy()]);
+        run(dir, &["clone", "-q", &origin.to_string_lossy(), &clone.to_string_lossy()]);
+        run(&clone, &["checkout", "-q", "-B", "main"]);
+        run(&clone, &["commit", "-q", "--allow-empty", "-m", "pushed"]);
+        run(&clone, &["push", "-q", "origin", "main"]);
+        run(&clone, &["commit", "-q", "--allow-empty", "-m", "local only"]);
+        let head = git(&clone, &["rev-parse", "main"]).unwrap();
+        (clone, head)
+    }
+
+    #[test]
+    fn the_worker_never_works_on_the_base_branch() {
+        let state = Arc::new(Mutex::new(task(44, "progress", vec![])));
+        state.lock().unwrap().summary.branch = "main".into();
+        let (ctx, _) = fake_ctx("base", fake_server(state.clone()), "touch agent-ran");
+        let (repo, head) = repo_with_unpushed_main(&ctx.cfg.work_dir().join("repo"));
+        let project = Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: String::new(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let task = state.lock().unwrap().clone();
+        let e = run_task(&ctx, "claude", task, project.clone(), repo.clone(), false).unwrap_err().to_string();
+        assert!(e.contains("base branch"), "{e}");
+        // Ni worktree, ni agent, et le main local garde son commit non poussé.
+        let wt = task_worktree(&ctx.cfg, &project, 44);
+        assert!(!wt.exists());
+        assert_eq!(git(&repo, &["rev-parse", "main"]).unwrap(), head);
+        // Garde-fous de plus bas niveau.
+        assert!(prepare_worktree(&repo, &wt, "main", "main").is_err());
+        assert!(!wt.exists());
+        assert!(push_leftovers(&repo, "main", "main").is_err());
+        assert_eq!(git(&repo, &["rev-parse", "origin/main"]).unwrap(), git(&repo, &["rev-parse", "main~1"]).unwrap());
         std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 }

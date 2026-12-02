@@ -21,7 +21,7 @@ use serde::Serialize;
 use std::io::Read;
 use std::path::PathBuf;
 use tikedenn_common::api::{ClaimNext, CreateTask, PatchTask, TaskDetail};
-use tikedenn_common::is_valid_status;
+use tikedenn_common::{is_base_branch, is_valid_status};
 
 const SKILL: &str = include_str!("../../agents/tikedenn/SKILL.md");
 
@@ -240,6 +240,13 @@ fn current_project(client: &Client) -> Option<tikedenn_common::api::Project> {
     client.projects(Some(&url)).ok()?.into_iter().next()
 }
 
+/// Base du projet de la tâche (« main/master » si non configurée) si `branch`
+/// la désigne : une tâche ne travaille jamais sur la branche de base.
+fn task_base_branch(task: &TaskDetail, branch: &str) -> Option<String> {
+    let base = task.repo.as_ref().map(|p| p.default_branch.trim()).unwrap_or("");
+    is_base_branch(branch, base).then(|| if base.is_empty() { "main/master".into() } else { format!("`{base}`") })
+}
+
 /// Avant une soumission : pousse la branche courante si c'est celle de la
 /// tâche et qu'elle a des commits non poussés.
 fn push_if_task_branch(task: &TaskDetail) -> Result<()> {
@@ -247,6 +254,10 @@ fn push_if_task_branch(task: &TaskDetail) -> Result<()> {
     let branch = &task.summary.branch;
     if branch.is_empty() || git::current_branch(&cwd).as_deref() != Some(branch.as_str()) {
         return Ok(());
+    }
+    // Jamais de push direct sur la base, même si la tâche y pointe.
+    if let Some(base) = task_base_branch(task, branch) {
+        bail!("The task branch `{branch}` is the base branch ({base}): not pushing it. Set a dedicated branch with `tkd branch`.");
     }
     if !git::is_clean(&cwd) {
         eprintln!("warning: uncommitted changes in {} are not part of the submission.", cwd.display());
@@ -391,6 +402,10 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
             println!("Comment added to #{id}.");
         }
         Cmd::Branch { id, name } => {
+            // Le serveur refuse aussi ; vérifié ici pour un message clair.
+            if let Some(base) = task_base_branch(&client.task(id)?, &name) {
+                bail!("`{}` is the base branch of the project ({base}): a task needs its own branch.", name.trim());
+            }
             let t = client.set_branch(id, &name)?;
             println!("Task #{id} branch: {}", t.summary.branch);
         }

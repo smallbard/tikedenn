@@ -470,6 +470,9 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     } else {
         format!("Worker started {agent} on branch `{branch}`")
     };
+    // Comparé après l'exécution : une branche déjà poussée (reprise, changements
+    // demandés) ne compte pas comme un travail produit par cet agent.
+    let before = git::work_state(&wt, &branch);
     let started = Instant::now();
     let (outcome, log_path, limit) = run_agent(ctx, agent, id, &wt, &prompt, "progress", &announce)?;
     match &outcome {
@@ -493,9 +496,9 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     }
     // Filet de sécurité : les commits non poussés partent sur la branche de
     // la tâche (jamais sur la base).
+    let produced = git::work_state(&wt, &branch) != before;
     let pushed = push_leftovers(&wt, &branch, &base);
     let dirty = !git::is_clean(&wt);
-    let produced = dirty || remote_branch_exists(&wt, &branch);
     let task = ctx.client.task(id)?;
     let still_mine = task.summary.status == "progress" && task.summary.claimed_by.as_deref() == Some(&ctx.claimer);
     if still_mine {
@@ -999,6 +1002,17 @@ mod tests {
                     let text = String::from_utf8_lossy(&body).into_owned();
                     t.log.push(entry(next, ME, "comment", &text));
                     (200, "{}".to_string())
+                } else if method == "POST" && (path.ends_with("/release") || path.ends_with("/move")) {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let to = v["status"].as_str().unwrap_or("todo").to_string();
+                    let next = last_log_id(&t) + 1;
+                    let body = format!("{} → {to}", t.summary.status);
+                    t.log.push(entry(next, ME, "move", &body));
+                    if path.ends_with("/release") {
+                        t.summary.claimed_by = None;
+                    }
+                    t.summary.status = to;
+                    (200, serde_json::to_string(&*t).unwrap())
                 } else if method == "GET" {
                     (200, serde_json::to_string(&*t).unwrap())
                 } else {
@@ -1176,6 +1190,62 @@ mod tests {
         assert!(!wt.exists());
         assert!(push_leftovers(&repo, "main", "main").is_err());
         assert_eq!(git(&repo, &["rev-parse", "origin/main"]).unwrap(), git(&repo, &["rev-parse", "main~1"]).unwrap());
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    /// Branche de tâche déjà poussée (passage précédent) dans un clone.
+    fn repo_with_pushed_branch(dir: &Path, branch: &str) -> PathBuf {
+        let (clone, _) = repo_with_unpushed_main(dir);
+        let run = |args: &[&str]| {
+            let ok = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&clone).output().unwrap();
+            assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+        };
+        run(&["checkout", "-q", "-b", branch]);
+        run(&["commit", "-q", "--allow-empty", "-m", "previous run"]);
+        run(&["push", "-q", "origin", branch]);
+        run(&["checkout", "-q", "main"]);
+        run(&["branch", "-q", "-D", branch]);
+        clone
+    }
+
+    fn run_on_pushed_branch(name: &str, id: i64, script: &str) -> (Ctx, TaskDetail) {
+        let state = Arc::new(Mutex::new(task(id, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, _) = fake_ctx(name, fake_server(state.clone()), script);
+        let branch = format!("task/{id}");
+        let repo = repo_with_pushed_branch(&ctx.cfg.work_dir().join("repo"), &branch);
+        let project = Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: "main".into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let t = state.lock().unwrap().clone();
+        run_task(&ctx, "claude", t, project, repo, false).unwrap();
+        let t = state.lock().unwrap().clone();
+        (ctx, t)
+    }
+
+    #[test]
+    fn a_quick_failure_on_an_already_pushed_branch_goes_back_to_todo() {
+        // Agent qui plante au démarrage (auth expirée…) sans message de limite.
+        let (ctx, t) = run_on_pushed_branch("quickfail", 45, "echo 'not logged in' >&2; exit 1");
+        assert_eq!(t.summary.status, "todo", "{:?}", t.log);
+        assert!(t.log.last().unwrap().body.contains("progress → todo"));
+        assert!(ctx.paused_for().is_some(), "agents are paused");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_quick_run_that_commits_on_an_already_pushed_branch_goes_to_review() {
+        let script = "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m new; exit 1";
+        let (ctx, t) = run_on_pushed_branch("quickcommit", 46, script);
+        assert_eq!(t.summary.status, "review", "{:?}", t.log);
+        assert!(ctx.paused_for().is_none());
+        // Le filet de sécurité a poussé le nouveau commit.
+        let wt = ctx.cfg.work_dir().join("repo/clone");
+        assert_eq!(git(&wt, &["log", "-1", "--format=%s", "origin/task/46"]).unwrap(), "new");
         std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 }

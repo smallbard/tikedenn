@@ -411,10 +411,13 @@ pub fn is_safe_branch(b: &str) -> bool {
 
 /// Ids de dépendances saisis librement (« 12, #15 16 »).
 fn parse_deps(s: &str) -> Vec<i64> {
-    let mut ids: Vec<i64> = s
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|x| x.parse().ok())
-        .collect();
+    normalize_deps(&s.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect::<Vec<_>>())
+}
+
+/// Dépendances triées et sans doublon (`[1, 1]` deviendrait sinon deux
+/// lignes de `task_deps` avec la même clé primaire).
+pub fn normalize_deps(deps: &[i64]) -> Vec<i64> {
+    let mut ids = deps.to_vec();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -452,16 +455,16 @@ fn check_deps(conn: &Connection, task_id: i64, deps: &[i64]) -> rusqlite::Result
     Ok(Ok(()))
 }
 
-/// Remplace les dépendances d'une tâche.
+/// Remplace les dépendances d'une tâche (doublons ignorés), en une
+/// transaction.
 pub fn save_deps(conn: &Connection, task_id: i64, deps: &[i64]) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM task_deps WHERE task_id = ?1", [task_id])?;
-    for d in deps {
-        conn.execute(
-            "INSERT INTO task_deps (task_id, depends_on) VALUES (?1, ?2)",
-            [task_id, *d],
-        )?;
-    }
-    Ok(())
+    crate::db::atomic(conn, |conn| {
+        conn.execute("DELETE FROM task_deps WHERE task_id = ?1", [task_id])?;
+        for d in normalize_deps(deps) {
+            conn.execute("INSERT INTO task_deps (task_id, depends_on) VALUES (?1, ?2)", [task_id, d])?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Template)]
@@ -745,8 +748,12 @@ fn validate_form(conn: &Connection, task_id: i64, f: &TaskForm) -> rusqlite::Res
 }
 
 /// Insère une tâche dans l'état initial `status` (`draft`, ou `todo` pour un
-/// humain depuis l'UI) et journalise sa création.
+/// humain depuis l'UI) et journalise sa création, en une transaction.
 pub fn insert_task(conn: &Connection, actor: &Actor, t: &ValidTask, status: &str) -> rusqlite::Result<i64> {
+    crate::db::atomic(conn, |conn| insert_task_tx(conn, actor, t, status))
+}
+
+fn insert_task_tx(conn: &Connection, actor: &Actor, t: &ValidTask, status: &str) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO tasks (user_id, project_id, status, priority, branch, title, description, acceptance)
          VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7)",
@@ -775,15 +782,17 @@ pub async fn create_task(
     Form(f): Form<TaskForm>,
 ) -> AppResult {
     let conn = state.conn()?;
-    let t = match validate_form(&conn, 0, &f)? {
-        Ok(t) => t,
-        Err(msg) => {
-            let url = format!("/tasks/new?project={}", f.filter);
-            return Ok(redirect_with_error(&url, Some(&msg)));
-        }
-    };
     let status = if f.status == "todo" { "todo" } else { "draft" };
-    insert_task(&conn, &Actor::Human(user), &t, status)?;
+    let created = crate::db::atomic(&conn, |conn| -> rusqlite::Result<Result<i64, String>> {
+        match validate_form(conn, 0, &f)? {
+            Ok(t) => insert_task(conn, &Actor::Human(user), &t, status).map(Ok),
+            Err(msg) => Ok(Err(msg)),
+        }
+    })?;
+    if let Err(msg) = created {
+        let url = format!("/tasks/new?project={}", f.filter);
+        return Ok(redirect_with_error(&url, Some(&msg)));
+    }
     Ok(redirect_dashboard(f.filter))
 }
 
@@ -796,21 +805,28 @@ pub async fn update_task(
     Form(f): Form<TaskForm>,
 ) -> AppResult {
     let conn = state.conn()?;
-    let t = match validate_form(&conn, id, &f)? {
-        Ok(t) => t,
-        Err(msg) => return Ok(redirect_edit(id, f.filter, Some(&msg))),
-    };
-    let changed = conn.execute(
-        "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
-                priority = ?5, branch = ?6, updated_at = datetime('now'),
-                approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
-         WHERE id = ?7",
-        rusqlite::params![t.title, t.description, t.acceptance, t.project_id, t.priority, t.branch, id],
-    )?;
-    if changed == 0 {
-        return Err(AppError::not_found("Task not found."));
+    // Validation (dépendances : cycles) et écritures dans la même transaction.
+    let saved = crate::db::atomic(&conn, |conn| -> Result<Result<(), String>, AppError> {
+        let t = match validate_form(conn, id, &f)? {
+            Ok(t) => t,
+            Err(msg) => return Ok(Err(msg)),
+        };
+        let changed = conn.execute(
+            "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
+                    priority = ?5, branch = ?6, updated_at = datetime('now'),
+                    approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
+             WHERE id = ?7",
+            rusqlite::params![t.title, t.description, t.acceptance, t.project_id, t.priority, t.branch, id],
+        )?;
+        if changed == 0 {
+            return Err(AppError::not_found("Task not found."));
+        }
+        save_deps(conn, id, &t.depends_on)?;
+        Ok(Ok(()))
+    })?;
+    if let Err(msg) = saved {
+        return Ok(redirect_edit(id, f.filter, Some(&msg)));
     }
-    save_deps(&conn, id, &t.depends_on)?;
     drop(conn);
     if !f.status.is_empty() {
         if let Err(e) = move_as_human(&state, &user, id, &f.status).await? {

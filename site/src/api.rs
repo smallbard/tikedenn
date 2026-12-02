@@ -135,15 +135,21 @@ pub fn op_get_task(conn: &Connection, actor: &Actor, id: i64) -> ApiResult<TaskD
 }
 
 /// Crée une tâche en draft (suite de travail proposée par un agent : c'est
-/// un humain qui la passera en todo).
+/// un humain qui la passera en todo). Validation et écritures dans une
+/// même transaction ; `depends_on` est dédoublonné.
 pub fn op_create_task(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiResult<TaskDetail> {
+    crate::db::atomic(conn, |conn| create_task_tx(conn, actor, c))
+}
+
+fn create_task_tx(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiResult<TaskDetail> {
     let project = match c.project.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => Some(project_id(conn, actor, p)?),
         None => None,
     };
     let priority = c.priority.unwrap_or(DEFAULT_PRIORITY);
+    let deps = board::normalize_deps(&c.depends_on);
     let (title, project_id, branch) =
-        board::validate_task(conn, 0, &c.title, project, priority, &c.branch, &c.depends_on)?.map_err(ApiError::invalid)?;
+        board::validate_task(conn, 0, &c.title, project, priority, &c.branch, &deps)?.map_err(ApiError::invalid)?;
     let id = insert_task(
         conn,
         actor,
@@ -154,7 +160,7 @@ pub fn op_create_task(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiRe
             project_id,
             priority,
             branch,
-            depends_on: c.depends_on.clone(),
+            depends_on: deps,
         },
         "draft",
     )?;
@@ -164,8 +170,13 @@ pub fn op_create_task(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiRe
 /// Modifie les champs présents d'une tâche (refusé si un autre agent la
 /// détient ; pour un agent, voir aussi `workflow::check_agent_may_edit`).
 /// Changer la branche invalide le commit approuvé. Chaque modification est
-/// tracée dans le journal.
+/// tracée dans le journal. Le tout en une transaction ; `depends_on` est
+/// dédoublonné.
 pub fn op_patch_task(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> ApiResult<TaskDetail> {
+    crate::db::atomic(conn, |conn| patch_task_tx(conn, actor, id, p))
+}
+
+fn patch_task_tx(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> ApiResult<TaskDetail> {
     let task = op_get_task(conn, actor, id)?;
     let project = match p.project.as_deref().map(str::trim) {
         None => task.summary.project_id,
@@ -182,7 +193,7 @@ pub fn op_patch_task(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -
     let title = p.title.as_deref().unwrap_or(&task.summary.title);
     let priority = p.priority.unwrap_or(task.summary.priority);
     let branch = p.branch.as_deref().unwrap_or(&task.summary.branch);
-    let deps = p.depends_on.clone().unwrap_or_else(|| task.depends_on.clone());
+    let deps = board::normalize_deps(p.depends_on.as_deref().unwrap_or(&task.depends_on));
     let (title, project, branch) =
         board::validate_task(conn, id, title, project, priority, branch, &deps)?.map_err(ApiError::invalid)?;
     let description = p.description.as_deref().map_or(task.description.clone(), |d| d.trim().to_string());
@@ -195,7 +206,7 @@ pub fn op_patch_task(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -
         ("acceptance criteria", acceptance != task.acceptance),
         ("project", project != task.summary.project_id),
         ("priority", priority != task.summary.priority),
-        ("dependencies", sorted(&deps) != sorted(&task.depends_on)),
+        ("dependencies", deps != board::normalize_deps(&task.depends_on)),
     ] {
         if differs {
             changed.push(name);
@@ -222,13 +233,6 @@ pub fn op_patch_task(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -
         workflow::log(conn, id, actor, "comment", &format!("Updated {}", changed.join(", ")))?;
     }
     op_get_task(conn, actor, id)
-}
-
-fn sorted(v: &[i64]) -> Vec<i64> {
-    let mut v = v.to_vec();
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 
 pub fn op_claim(conn: &Connection, actor: &Actor, id: i64, c: &Claim) -> ApiResult<TaskDetail> {
@@ -441,8 +445,10 @@ pub async fn upload_file(
     if !files::task_exists(&conn, id)? {
         return Err(ApiError::not_found("Task"));
     }
-    files::insert_file(&conn, id, name, mime, &body)?;
-    workflow::log(&conn, id, &actor, "comment", &format!("Attached file `{name}`"))?;
+    crate::db::atomic(&conn, |conn| {
+        files::insert_file(conn, id, name, mime, &body)?;
+        workflow::log(conn, id, &actor, "comment", &format!("Attached file `{name}`"))
+    })?;
     Ok((StatusCode::CREATED, Json(op_get_task(&conn, &actor, id)?)))
 }
 
@@ -501,6 +507,26 @@ mod tests {
         let retitle = PatchTask { title: Some("x".into()), ..Default::default() };
         assert!(op_patch_task(&conn, &agent("pi"), 1, &retitle).is_err());
         assert_eq!(op_patch_task(&conn, &a, 1, &retitle).unwrap().summary.title, "x");
+    }
+
+    #[test]
+    fn duplicate_dependencies_are_merged_and_self_dependency_refused() {
+        let conn = setup();
+        let a = agent("claude");
+        let c = CreateTask { title: "d".into(), depends_on: vec![1, 1], ..Default::default() };
+        let t = op_create_task(&conn, &a, &c).unwrap();
+        assert_eq!(t.depends_on, vec![1]);
+        let n: i64 = conn.query_row("SELECT count(*) FROM task_deps WHERE task_id = ?1", [t.summary.id], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(t.log.len(), 1);
+        // Patch : doublons fusionnés, auto-dépendance refusée sans rien écrire.
+        let p = PatchTask { depends_on: Some(vec![2, 1, 2]), ..Default::default() };
+        let h = human();
+        assert_eq!(op_patch_task(&conn, &h, t.summary.id, &p).unwrap().depends_on, vec![1, 2]);
+        let own = PatchTask { title: Some("e".into()), depends_on: Some(vec![t.summary.id]), ..Default::default() };
+        assert!(op_patch_task(&conn, &h, t.summary.id, &own).is_err());
+        let after = op_get_task(&conn, &a, t.summary.id).unwrap();
+        assert_eq!((after.summary.title.as_str(), after.depends_on), ("d", vec![1, 2]));
     }
 
     fn human() -> Actor {

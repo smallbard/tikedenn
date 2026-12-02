@@ -430,9 +430,51 @@ fn table_sql(conn: &Connection, table: &str) -> rusqlite::Result<String> {
     }
 }
 
+/// Exécute `f` dans une transaction (BEGIN IMMEDIATE : le verrou d'écriture
+/// est pris d'emblée, les lectures de validation restent donc cohérentes
+/// avec les écritures qui suivent), validée si `f` réussit, annulée sinon.
+/// Déjà dans une transaction (appel imbriqué), `f` s'exécute simplement
+/// dans celle-ci.
+pub fn atomic<T, E: From<rusqlite::Error>>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_rolls_back_on_error_and_nests() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER PRIMARY KEY);").unwrap();
+        let count = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap() };
+        let r: rusqlite::Result<()> = atomic(&conn, |c| {
+            c.execute("INSERT INTO t VALUES (1)", [])?;
+            c.execute("INSERT INTO t VALUES (1)", [])?; // clé primaire violée
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(count(&conn), 0);
+        assert!(conn.is_autocommit());
+        // Imbriqué : l'échec interne annule aussi l'écriture externe.
+        let r: rusqlite::Result<()> = atomic(&conn, |c| {
+            c.execute("INSERT INTO t VALUES (2)", [])?;
+            atomic(c, |c| c.execute("INSERT INTO t VALUES (2)", []).map(|_| ()))
+        });
+        assert!(r.is_err());
+        assert_eq!(count(&conn), 0);
+        atomic(&conn, |c| c.execute("INSERT INTO t VALUES (3)", []).map(|_| ())).unwrap();
+        assert_eq!(count(&conn), 1);
+    }
 
     fn version(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()

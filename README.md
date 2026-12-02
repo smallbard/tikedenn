@@ -151,7 +151,7 @@ claude mcp add --transport http tikedenn https://tikedenn.smallbard.com/mcp \
 
 ```sh
 cargo install --path cli                         # installs tkd
-tkd login --url https://tikedenn.smallbard.com --token tkd_…
+tkd login --url https://tikedenn.smallbard.com     # asks for the token (tkd_…) without displaying it
 tkd install-skill                                # tikedenn skill for Claude Code and pi
 ```
 
@@ -240,7 +240,7 @@ install the provided user service (under your own account, to keep your git /
 SSH credentials and your `tkd` configuration):
 
 ```sh
-tkd login --url https://… --token tkd_…         # first: otherwise the service fails in a loop
+tkd login --url https://…                       # first: otherwise the service fails in a loop
 cp cli/deploy/tikedenn-worker.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now tikedenn-worker

@@ -142,6 +142,12 @@ fn publish(ctx: &Ctx, id: i64, name: &str, dir: &Path) -> Result<()> {
     if cmd.is_empty() {
         bail!("No publish command configured.");
     }
+    // Validé par le site ; revérifié ici (défense en profondeur) : un nom
+    // commençant par `-` serait pris pour une option. Pas de `--` : `publish`
+    // lit le projet en premier argument et ne l'accepte pas.
+    if !tikedenn_common::is_valid_publish_name(name) {
+        bail!("Invalid publish name `{name}` (letters, digits, '-', '_' or '.', not starting with '-').");
+    }
     let (log_path, log) = log_file(&ctx.cfg, &format!("deploy-{id}"))?;
     println!("[#{id}] publishing with `{} {name}` (log {})", cmd.join(" "), log_path.display());
     let status = Command::new(&cmd[0])
@@ -484,6 +490,21 @@ mod tests {
         assert_eq!(worktrees(), 1);
         // The running marker is gone with the deploy.
         assert!(!cfg.work_dir().join("running").join("task-9").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn publish_refuses_a_name_that_looks_like_an_option() {
+        let dir = std::env::temp_dir().join(format!("tkd-publish-dash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = dir.join("ran");
+        let mut cfg = test_config();
+        cfg.worker.work_dir = dir.join("work").to_string_lossy().into_owned();
+        cfg.worker.publish_command =
+            vec!["sh".into(), "-c".into(), format!("touch '{}'", ran.display()), "sh".into()];
+        let e = super::publish(&ctx(&cfg), 1, "--list", &dir).unwrap_err();
+        assert!(format!("{e:#}").contains("Invalid publish name"), "{e:#}");
+        assert!(!ran.exists(), "the publish command must not run");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

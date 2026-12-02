@@ -29,7 +29,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Config {
@@ -160,7 +160,7 @@ impl Config {
     pub fn require_server(&self) -> Result<()> {
         if self.url.is_empty() || self.token.is_empty() {
             bail!(
-                "Tikedenn is not configured: run `tkd login --url <site> --token <token>` \
+                "Tikedenn is not configured: run `tkd login --url <site>` \
                  (token created on the site's Agents page), or set TIKEDENN_URL and TIKEDENN_TOKEN."
             );
         }
@@ -173,12 +173,7 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, toml::to_string_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        write_private(&path, toml::to_string_pretty(self)?.as_bytes())?;
         Ok(path)
     }
 
@@ -213,6 +208,25 @@ pub fn tail(content: &str, lines: usize, max_chars: usize) -> String {
     }
 }
 
+/// Écrit `bytes` dans `path`, lisible par son seul propriétaire : le fichier est
+/// créé directement en 0600 (jamais lisible par d'autres, quel que soit l'umask),
+/// et un fichier existant aux droits plus larges est restreint avant d'être réécrit.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    Ok(file.sync_all()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +244,24 @@ mod tests {
         assert_eq!(cfg.worker.agent, "pi");
         assert_eq!(cfg.worker.max_parallel, 1);
         assert!(cfg.worker.claude_command.iter().any(|a| a == "{prompt}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_is_created_and_kept_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tkd-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        write_private(&path, b"token = \"a\"").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // An existing file with wider permissions is restricted.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"token = \"b\"").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "token = \"b\"");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

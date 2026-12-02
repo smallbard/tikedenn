@@ -39,11 +39,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Save the site URL and API token (created on the site's Agents page).
+    /// Without `--token`, the token is asked without being displayed (or read
+    /// from stdin when it is not a terminal): `--token` shows it in `ps` and
+    /// the shell history.
     Login {
         #[arg(long)]
         url: String,
         #[arg(long)]
-        token: String,
+        token: Option<String>,
     },
     /// Show the identity of the configured token.
     Whoami,
@@ -285,6 +288,67 @@ fn install_skill() -> Result<()> {
     Ok(())
 }
 
+/// Lit le token de `tkd login` : invite sans écho sur un terminal, sinon
+/// première ligne de stdin (`tkd login --url … < fichier`, pipe).
+fn read_token() -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    if stdin.is_terminal() {
+        eprint!("API token (not displayed): ");
+        std::io::stderr().flush()?;
+        let _echo = EchoOff::new();
+        stdin.lock().read_line(&mut line)?; // ECHONL : le retour à la ligne reste affiché
+    } else {
+        stdin.lock().read_line(&mut line)?;
+    }
+    Ok(line.trim().to_string())
+}
+
+/// Désactive l'écho du terminal (stdin) tant qu'il vit ; restaure l'état
+/// initial à la destruction. Sans effet hors Unix ou si stdin n'est pas un tty.
+struct EchoOff {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+}
+
+impl EchoOff {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            // SAFETY: termios est une structure C simple, remplie par tcgetattr
+            // avant toute lecture ; seul le descripteur 0 (stdin) est utilisé.
+            unsafe {
+                let mut t: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
+                    return Self { saved: None };
+                }
+                let saved = t;
+                t.c_lflag &= !libc::ECHO;
+                t.c_lflag |= libc::ECHONL;
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) != 0 {
+                    return Self { saved: None };
+                }
+                Self { saved: Some(saved) }
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(t) = self.saved {
+            // SAFETY: restaure l'état lu par tcgetattr sur le même descripteur.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+            }
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let json = cli.json;
     let cfg = Config::load()?;
@@ -292,7 +356,14 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Login { url, token } => {
             let mut cfg = cfg;
             cfg.url = url.trim_end_matches('/').to_string();
+            let token = match token {
+                Some(t) => t,
+                None => read_token()?,
+            };
             cfg.token = token.trim().to_string();
+            if cfg.token.is_empty() {
+                bail!("No token given.");
+            }
             let me = Client::new(&cfg)?.me().context("The site refused this token")?;
             let path = cfg.save()?;
             println!("Logged in as {}/{} ({}) — saved to {}", me.username, me.token, me.scope, path.display());

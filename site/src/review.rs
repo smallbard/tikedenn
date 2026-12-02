@@ -120,7 +120,7 @@ pub async fn release(
     Ok(redirect_edit(id, f.filter, None))
 }
 
-/// Commentaire de revue rattaché à un élément de l'onglet « Code quality ».
+/// Commentaire de revue rattaché à un élément des onglets de qualité.
 #[derive(Clone, Debug)]
 pub struct Note {
     pub id: i64,
@@ -155,7 +155,7 @@ pub fn quality_notes(conn: &rusqlite::Connection, task_id: i64) -> rusqlite::Res
     Ok(out)
 }
 
-/// Fragment des commentaires d'un élément de l'onglet « Code quality »
+/// Fragment des commentaires d'un élément des onglets de qualité
 /// (inclus dans la page de diff, renvoyé seul après un ajout via htmx).
 #[derive(Template)]
 #[template(path = "quality_notes.html")]

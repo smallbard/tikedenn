@@ -62,28 +62,29 @@ these transitions are reserved for humans (enforced by the server).
   reviews, state changes, deployment logs).
 - **Review**: on the task page and on the **diff** page (branch vs base since
   the fork point, cached clone per project), *Approve* / *Request changes*
-  panel. "To review" badge in the navigation. The diff page has two tabs:
-  - **Code quality** (default), computed on the code added by the branch:
-    - **complexity** of every touched function — cyclomatic and cognitive
-      (SonarSource), with the change from the base branch (Rust, Go, JS/TS,
-      C-like languages, Python);
-    - **duplication** rate of the added lines, and the blocks identical or
-      very close (identifiers and literals aside) to code elsewhere in the
-      branch or the repository;
-    - **security (SAST)**: pattern rules on the added lines — hard-coded
-      secrets (masked), SQL / shell injection, `eval`, XSS sinks, unsafe
-      deserialization, disabled TLS checks, weak crypto… with severity and
-      CWE. A line containing `nosec` or `sast-ignore` is skipped, a file
-      containing `sast-ignore-file` too.
+  panel. "To review" badge in the navigation. The diff page analyses the code
+  added by the branch: **summary cards** (worst complexity, duplication rate,
+  security findings by severity) sit above four tabs — a card opens its tab:
+  - **Complexity** (default): every touched function with its cyclomatic and
+    cognitive (SonarSource) complexity and the change from the base branch
+    (Rust, Go, JS/TS, C-like languages, Python);
+  - **Duplicated code**: blocks of added code identical or very close
+    (identifiers and literals aside) to code elsewhere in the branch or the
+    repository;
+  - **Security (SAST)**: pattern rules on the added lines — hard-coded
+    secrets (masked), SQL / shell injection, `eval`, XSS sinks, unsafe
+    deserialization, disabled TLS checks, weak crypto… with severity and CWE.
+    A line containing `nosec` or `sast-ignore` is skipped, a file containing
+    `sast-ignore-file` too;
+  - **Diff**: the files with syntax highlighting; items of the other tabs
+    link to their file.
 
-    Every item takes **review comments** (no page reload): they go to the
-    task log with their location, so the agent reads them when the task
-    comes back. The analysis is lexical (no parser): approximate, and SAST
-    findings are to be confirmed by reading the code.
-  - **Diff**: the files with syntax highlighting; quality items link to their
-    file.
+  Every item takes **review comments** (no page reload): they go to the task
+  log with their location, so the agent reads them when the task comes back.
+  The analysis is lexical (no parser): approximate, and SAST findings are to
+  be confirmed by reading the code.
 
-  ![Code quality tab: complexity, duplication and SAST tables with review comments](docs/quality.png)
+  ![Diff page: summary cards above the Complexity, Duplicated code, Security (SAST) and Diff tabs, with a review comment](docs/quality.png)
 - **Shared projects**: git repository (+ personal token for a private https
   repository), base branch (main/master by default), `publish` name and
   **agent**: the worker's default, Claude Code, pi, or *None* — a project

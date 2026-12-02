@@ -150,8 +150,9 @@
   });
 })();
 
-// Page de diff : onglets « Code quality » / « Diff » (onglet mémorisé dans
-// l'ancre de l'URL) et liens d'un élément de qualité vers son fichier.
+// Page de diff : cartes récapitulatives et onglets « Complexity »,
+// « Duplicated code », « Security (SAST) », « Diff » (onglet mémorisé dans
+// l'ancre de l'URL) ; liens d'un élément vers son fichier dans le diff.
 (function () {
   'use strict';
 
@@ -161,17 +162,25 @@
       p.hidden = p.dataset.panel !== name;
       found = found || !p.hidden;
     });
-    if (!found) return;
-    document.querySelectorAll('.tabs .tab').forEach(function (b) {
+    if (!found) return false;
+    document.querySelectorAll('.tabs .tab, .q-card[data-tab]').forEach(function (b) {
       b.classList.toggle('active', b.dataset.tab === name);
     });
+    return true;
+  }
+
+  // Le premier onglet est celui par défaut : pas d'ancre pour lui.
+  function remember(name) {
+    var first = document.querySelector('.tabs .tab');
+    var url = location.pathname + location.search;
+    history.replaceState(null, '', first && first.dataset.tab === name ? url : url + '#' + name);
   }
 
   document.addEventListener('click', function (e) {
-    var tab = e.target.closest && e.target.closest('.tabs .tab');
+    var tab = e.target.closest && e.target.closest('.tabs .tab, .q-card[data-tab]');
     if (tab) {
-      showTab(tab.dataset.tab);
-      history.replaceState(null, '', tab.dataset.tab === 'quality' ? location.pathname + location.search : '#diff');
+      e.preventDefault();
+      if (showTab(tab.dataset.tab)) remember(tab.dataset.tab);
       return;
     }
     var link = e.target.closest && e.target.closest('a.goto-file');
@@ -180,12 +189,14 @@
     if (!target) return;
     e.preventDefault();
     showTab('diff');
-    history.replaceState(null, '', '#diff');
+    remember('diff');
     target.open = true;
     target.scrollIntoView({ block: 'start' });
   });
 
   document.addEventListener('DOMContentLoaded', function () {
-    if (location.hash === '#diff') showTab('diff');
+    if (document.querySelector('.tabs .tab')) {
+      showTab(location.hash.slice(1)) || showTab(document.querySelector('.tabs .tab').dataset.tab);
+    }
   });
 })();

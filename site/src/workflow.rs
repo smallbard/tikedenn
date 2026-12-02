@@ -188,7 +188,7 @@ pub fn log(conn: &Connection, task_id: i64, actor: &Actor, kind: &str, body: &st
     log_anchored(conn, task_id, actor, kind, body, "")
 }
 
-/// Entrée du journal rattachée à un élément de l'onglet « Code quality »
+/// Entrée du journal rattachée à un élément des onglets de qualité
 /// (`anchor`, voir `quality.rs`).
 pub fn log_anchored(
     conn: &Connection,

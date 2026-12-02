@@ -1,4 +1,4 @@
-//! Qualité du code d'un diff (onglet « Code quality » de la page de diff) :
+//! Qualité du code d'un diff (onglets Complexity / Duplicated code de la page de diff) :
 //! complexité cyclomatique des fonctions touchées par la branche et
 //! duplication du code ajouté (blocs identiques ou très proches ailleurs dans
 //! le dépôt). Analyse lexicale indépendante du langage, à la manière de

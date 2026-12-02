@@ -1,8 +1,8 @@
 //! Diff de la branche d'une tâche vs la branche de base du projet : clone en
 //! cache du dépôt git du projet (git2), diff d'arbres depuis le point de
-//! divergence, rendu par fichier. C'est la page de revue humaine, en deux
-//! onglets : « Code quality » (complexité, duplication : `quality.rs`) puis
-//! le diff lui-même.
+//! divergence, rendu par fichier. C'est la page de revue humaine : cartes
+//! récapitulatives puis onglets « Complexity », « Duplicated code »
+//! (`quality.rs`), « Security (SAST) » (`sast.rs`) et le diff lui-même.
 
 use crate::auth::CurrentUser;
 use crate::highlight;
@@ -48,7 +48,7 @@ pub struct TaskDiffTemplate {
     /// Branche de base réellement utilisée (main, master…).
     pub base: String,
     pub files: Vec<DiffFile>,
-    /// Onglet « Code quality » (absent en cas d'erreur).
+    /// Cartes et onglets de qualité (absents en cas d'erreur).
     pub quality: Option<QualityReport>,
     pub error: Option<String>,
     /// Filtre projet du tableau à préserver (formulaires de revue).

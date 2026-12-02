@@ -162,20 +162,23 @@ pub fn op_create_task(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiRe
 }
 
 /// Modifie les champs présents d'une tâche (refusé si un autre agent la
-/// détient). Chaque modification est tracée dans le journal.
+/// détient ; pour un agent, voir aussi `workflow::check_agent_may_edit`).
+/// Changer la branche invalide le commit approuvé. Chaque modification est
+/// tracée dans le journal.
 pub fn op_patch_task(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> ApiResult<TaskDetail> {
     let task = op_get_task(conn, actor, id)?;
+    let project = match p.project.as_deref().map(str::trim) {
+        None => task.summary.project_id,
+        Some("") => None,
+        Some(key) => Some(project_id(conn, actor, key)?),
+    };
+    workflow::check_agent_may_edit(conn, actor, id, project)?;
     if task.summary.claim_active && task.summary.claimed_by.as_deref() != Some(&actor.claimer()) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!("The task is claimed by {}.", task.summary.claimed_by.unwrap_or_default()),
         ));
     }
-    let project = match p.project.as_deref().map(str::trim) {
-        None => task.summary.project_id,
-        Some("") => None,
-        Some(key) => Some(project_id(conn, actor, key)?),
-    };
     let title = p.title.as_deref().unwrap_or(&task.summary.title);
     let priority = p.priority.unwrap_or(task.summary.priority);
     let branch = p.branch.as_deref().unwrap_or(&task.summary.branch);
@@ -204,7 +207,8 @@ pub fn op_patch_task(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -
     }
     conn.execute(
         "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
-                priority = ?5, branch = ?6, updated_at = datetime('now')
+                priority = ?5, branch = ?6, updated_at = datetime('now'),
+                approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
          WHERE id = ?7",
         rusqlite::params![title, description, acceptance, project, priority, branch, id],
     )?;
@@ -497,5 +501,80 @@ mod tests {
         let retitle = PatchTask { title: Some("x".into()), ..Default::default() };
         assert!(op_patch_task(&conn, &agent("pi"), 1, &retitle).is_err());
         assert_eq!(op_patch_task(&conn, &a, 1, &retitle).unwrap().summary.title, "x");
+    }
+
+    fn human() -> Actor {
+        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0 })
+    }
+
+    fn approved_sha(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT approved_sha FROM tasks WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn agents_edit_only_tasks_in_todo_progress_or_review() {
+        let conn = setup();
+        let a = agent("claude");
+        let retitle = PatchTask { title: Some("x".into()), ..Default::default() };
+        let rebranch = PatchTask { branch: Some("task/other".into()), ..Default::default() };
+        for status in ["draft", "deploy", "done"] {
+            conn.execute("UPDATE tasks SET status = ?1 WHERE id = 1", [status]).unwrap();
+            for p in [&retitle, &rebranch] {
+                let e = op_patch_task(&conn, &a, 1, p).unwrap_err();
+                assert_eq!(e.status, StatusCode::FORBIDDEN, "{status}: {}", e.message);
+            }
+            // Un humain garde la main.
+            op_patch_task(&conn, &human(), 1, &PatchTask { priority: Some(2), ..Default::default() }).unwrap();
+        }
+        for status in ["todo", "progress", "review"] {
+            conn.execute("UPDATE tasks SET status = ?1, title = 'a', branch = '' WHERE id = 1", [status]).unwrap();
+            assert_eq!(op_patch_task(&conn, &a, 1, &retitle).unwrap().summary.title, "x");
+            assert_eq!(op_patch_task(&conn, &a, 1, &rebranch).unwrap().summary.branch, "task/other");
+        }
+    }
+
+    #[test]
+    fn agents_cannot_move_tasks_to_or_from_human_projects() {
+        let conn = setup();
+        conn.execute_batch(
+            "INSERT INTO projects (name, agent) VALUES ('app', ''), ('chores', 'none');
+             UPDATE tasks SET project_id = 1 WHERE id = 1;
+             UPDATE tasks SET project_id = 2 WHERE id = 2;",
+        )
+        .unwrap();
+        let a = agent("claude");
+        let to = |p: &str| PatchTask { project: Some(p.into()), ..Default::default() };
+        // Vers un projet réservé aux humains.
+        assert_eq!(op_patch_task(&conn, &a, 1, &to("chores")).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(op_patch_task(&conn, &a, 3, &to("chores")).unwrap_err().status, StatusCode::FORBIDDEN);
+        // Depuis un projet réservé aux humains (vers un autre projet ou aucun).
+        assert_eq!(op_patch_task(&conn, &a, 2, &to("app")).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(op_patch_task(&conn, &a, 2, &to("")).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(op_patch_task(&conn, &a, 2, &PatchTask { title: Some("x".into()), ..Default::default() })
+            .unwrap_err()
+            .status, StatusCode::FORBIDDEN);
+        // Entre projets ouverts aux agents : permis ; un humain fait ce qu'il veut.
+        assert_eq!(op_patch_task(&conn, &a, 3, &to("app")).unwrap().summary.project_id, Some(1));
+        assert_eq!(op_patch_task(&conn, &human(), 1, &to("chores")).unwrap().summary.project_id, Some(2));
+        assert_eq!(op_patch_task(&conn, &human(), 2, &to("app")).unwrap().summary.project_id, Some(1));
+    }
+
+    #[test]
+    fn changing_the_branch_invalidates_the_approved_commit() {
+        let conn = setup();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        conn.execute("UPDATE tasks SET status = 'review', branch = 'task/a', approved_sha = ?1 WHERE id = 1", [sha])
+            .unwrap();
+        let a = agent("claude");
+        // Autre champ : le commit figé reste ; changement de branche : effacé.
+        op_patch_task(&conn, &a, 1, &PatchTask { title: Some("x".into()), ..Default::default() }).unwrap();
+        assert_eq!(approved_sha(&conn, 1), sha);
+        op_patch_task(&conn, &a, 1, &PatchTask { branch: Some("task/b".into()), ..Default::default() }).unwrap();
+        assert_eq!(approved_sha(&conn, 1), "");
+        // Idem pour un humain sur une tâche approuvée : le déploiement sera refusé.
+        conn.execute("UPDATE tasks SET status = 'deploy', approved_sha = ?1 WHERE id = 1", [sha]).unwrap();
+        op_patch_task(&conn, &human(), 1, &PatchTask { branch: Some("task/c".into()), ..Default::default() }).unwrap();
+        let t = op_get_task(&conn, &human(), 1).unwrap();
+        assert_eq!(t.approved_sha, "");
     }
 }

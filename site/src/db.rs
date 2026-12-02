@@ -128,6 +128,16 @@ pub fn init_app_schema(conn: &Connection) -> anyhow::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 7 {
+        // Commit de la branche relu et approuvé (passage en deploy) : le
+        // worker ne déploie que ce commit ; '' hors de l'état deploy.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE tasks ADD COLUMN approved_sha TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 7;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -390,7 +400,7 @@ mod tests {
         init_app_schema(&conn).unwrap();
         let ddl = table_sql(&conn, "projects").unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 6);
+        assert_eq!(version(&conn), 7);
         assert_eq!(table_sql(&conn, "projects").unwrap(), ddl);
         assert!(!has_column(&conn, "projects", "git_token").unwrap());
     }
@@ -417,7 +427,7 @@ mod tests {
         )
         .unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 6);
+        assert_eq!(version(&conn), 7);
         assert!(has_column(&conn, "users", "is_admin").unwrap());
         assert!(has_column(&conn, "tasks", "branch").unwrap());
         assert!(table_sql(&conn, "tasks").unwrap().contains("'review'"));

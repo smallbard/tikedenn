@@ -148,6 +148,34 @@ fn check_agent_allowed(actor: &Actor, st: &TaskState) -> WfResult {
     Ok(())
 }
 
+/// Un agent ne modifie une tâche (champs, branche, projet) qu'en todo,
+/// progress ou review : un brouillon attend la décision d'un humain, une
+/// tâche approuvée ou terminée ne doit plus bouger. Il ne peut pas non plus
+/// la faire entrer dans un projet réservé aux humains ni l'en sortir.
+/// `new_project` : projet de la tâche après modification. Sans effet pour
+/// un humain.
+pub fn check_agent_may_edit(conn: &Connection, actor: &Actor, id: i64, new_project: Option<i64>) -> WfResult {
+    if !actor.is_agent() {
+        return Ok(());
+    }
+    let st = task_state(conn, id)?;
+    check_agent_allowed(actor, &st)?;
+    if !matches!(st.status.as_str(), "todo" | "progress" | "review") {
+        return Err(WfError::Forbidden(format!(
+            "An agent can only edit a task in todo, progress or review (this one is in {}).",
+            st.status
+        )));
+    }
+    if let Some(p) = new_project {
+        let agent: Option<String> =
+            conn.query_row("SELECT agent FROM projects WHERE id = ?1", [p], |r| r.get(0)).optional()?;
+        if agent.as_deref() == Some(NO_AGENT) {
+            return Err(WfError::Forbidden("An agent cannot move a task to a project reserved for humans (agent: none).".into()));
+        }
+    }
+    Ok(())
+}
+
 fn blocked_message(ids: &[i64]) -> String {
     let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
     format!("The task is blocked by {} (not done yet).", list.join(", "))
@@ -231,6 +259,40 @@ pub fn fetch_log(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<LogEnt
 /// en charge, sauf quand un agent passe lui-même la tâche en cours. `note`
 /// (rapport, erreur…) est ajoutée au journal.
 pub fn move_task(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<&str>) -> WfResult {
+    transition(conn, actor, id, to, note, "")
+}
+
+/// Approbation par un humain : la tâche passe en `deploy` en figeant le
+/// commit relu de sa branche (`sha`, None si la tâche n'a pas de branche),
+/// consigné dans le journal. Le worker ne déploiera que ce commit.
+pub fn approve(conn: &Connection, actor: &Actor, id: i64, sha: Option<&str>, comment: &str) -> WfResult {
+    if actor.is_agent() {
+        return Err(WfError::Forbidden("Only a human can approve a task.".into()));
+    }
+    if task_state(conn, id)?.status == "deploy" {
+        return Err(WfError::Conflict("The task is already approved.".into()));
+    }
+    let sha = sha.unwrap_or("");
+    if !sha.is_empty() && !is_full_sha(sha) {
+        return Err(WfError::Invalid(format!("Invalid commit '{sha}'.")));
+    }
+    transition(conn, actor, id, "deploy", None, sha)?;
+    let what = if sha.is_empty() { "Approved (no branch)".to_string() } else { format!("Approved commit `{sha}`") };
+    let comment = comment.trim();
+    let text = if comment.is_empty() { what } else { format!("{what}: {comment}") };
+    log(conn, id, actor, "review", &text)?;
+    Ok(())
+}
+
+/// SHA-1 complet (40 chiffres hexadécimaux) ou SHA-256 (64).
+pub fn is_full_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Changement d'état. `approved_sha` est le commit figé de la tâche dans son
+/// nouvel état : seule l'approbation en fournit un, tout autre changement
+/// d'état l'efface (un commit approuvé n'a de sens qu'en `deploy`).
+fn transition(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<&str>, approved_sha: &str) -> WfResult {
     if !is_valid_status(to) {
         return Err(WfError::Invalid(format!("Unknown task state '{to}'.")));
     }
@@ -261,9 +323,9 @@ pub fn move_task(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Opti
             "UPDATE tasks SET status = ?1, claimed_by = ?2,
                     claimed_until = CASE WHEN ?3 IS NULL THEN NULL
                                          ELSE datetime('now', '+' || ?3 || ' minutes') END,
-                    updated_at = datetime('now')
+                    approved_sha = ?6, updated_at = datetime('now')
              WHERE id = ?4 AND status = ?5",
-            rusqlite::params![to, claimed_by, ttl, id, st.status],
+            rusqlite::params![to, claimed_by, ttl, id, st.status, approved_sha],
         )?;
         if changed == 0 {
             return Err(WfError::Conflict("The task changed meanwhile; retry.".into()));
@@ -560,5 +622,62 @@ mod tests {
         assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(1));
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = 1", []).unwrap();
         assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn approval_freezes_the_reviewed_commit() {
+        let conn = setup();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let approved = |conn: &Connection| -> String {
+            conn.query_row("SELECT approved_sha FROM tasks WHERE id = 2", [], |r| r.get(0)).unwrap()
+        };
+        conn.execute("UPDATE tasks SET status = 'review', branch = 'task/x' WHERE id = 2", []).unwrap();
+        let h = Actor::Human(user());
+        // Un agent n'approuve pas ; un SHA abrégé ou invalide est refusé.
+        assert!(matches!(approve(&conn, &agent("claude"), 2, Some(sha), ""), Err(WfError::Forbidden(_))));
+        assert!(matches!(approve(&conn, &h, 2, Some("0123456"), ""), Err(WfError::Invalid(_))));
+        assert_eq!(status(&conn, 2), "review");
+        approve(&conn, &h, 2, Some(sha), "LGTM").unwrap();
+        assert_eq!((status(&conn, 2), approved(&conn)), ("deploy".to_string(), sha.to_string()));
+        // Le SHA figure dans l'entrée de journal de l'approbation.
+        let last = fetch_log(&conn, 2).unwrap().pop().unwrap();
+        assert_eq!((last.kind.as_str(), last.body), ("review", format!("Approved commit `{sha}`: LGTM")));
+        assert!(matches!(approve(&conn, &h, 2, Some(sha), ""), Err(WfError::Conflict(_))));
+        // Le worker prend la tâche (bail) sans toucher au commit figé.
+        claim(&conn, &agent("deployer"), 2, None, Some("deploy")).unwrap();
+        assert_eq!(approved(&conn), sha);
+        // Échec du déploiement → review : le commit figé n'a plus cours.
+        move_task(&conn, &agent("deployer"), 2, "review", Some("Deploy failed")).unwrap();
+        assert_eq!(approved(&conn), "");
+        // Approbation sans branche (rien à merger), ou déplacement manuel en deploy.
+        approve(&conn, &h, 1, None, "").unwrap();
+        assert_eq!(fetch_log(&conn, 1).unwrap().pop().unwrap().body, "Approved (no branch)");
+    }
+
+    #[test]
+    fn agents_edit_only_open_tasks_outside_human_projects() {
+        let conn = setup();
+        conn.execute_batch(
+            "INSERT INTO projects (name, agent) VALUES ('app', ''), ('chores', 'none');
+             UPDATE tasks SET project_id = 1;",
+        )
+        .unwrap();
+        let a = agent("claude");
+        let h = Actor::Human(user());
+        for (st, ok) in [("draft", false), ("todo", true), ("progress", true), ("review", true), ("deploy", false), ("done", false)] {
+            conn.execute("UPDATE tasks SET status = ?1 WHERE id = 1", [st]).unwrap();
+            let r = check_agent_may_edit(&conn, &a, 1, Some(1));
+            assert_eq!(r.is_ok(), ok, "{st}");
+            if !ok {
+                assert!(matches!(r, Err(WfError::Forbidden(_))));
+            }
+            assert!(check_agent_may_edit(&conn, &h, 1, Some(2)).is_ok());
+        }
+        // Vers un projet réservé aux humains, ou depuis un tel projet.
+        assert!(matches!(check_agent_may_edit(&conn, &a, 2, Some(2)), Err(WfError::Forbidden(_))));
+        assert!(check_agent_may_edit(&conn, &a, 2, None).is_ok());
+        conn.execute("UPDATE tasks SET project_id = 2 WHERE id = 2", []).unwrap();
+        assert!(matches!(check_agent_may_edit(&conn, &a, 2, Some(1)), Err(WfError::Forbidden(_))));
+        assert!(matches!(check_agent_may_edit(&conn, &a, 2, None), Err(WfError::Forbidden(_))));
     }
 }

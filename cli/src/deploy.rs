@@ -5,6 +5,8 @@
 //! En cas de conflit de merge, l'agent du projet tente d'abord de rebaser la
 //! branche sur la base ; la tâche revient en revue dans tous les cas (la
 //! résolution des conflits doit être relue avant le déploiement).
+//! Seul le commit approuvé (`approved_sha`) est mergé : si la branche a
+//! bougé depuis l'approbation, la tâche revient en revue sans rien merger.
 
 use crate::config::tail_file;
 use crate::git::{self, base_branch, git, git_ok, remote_branch_exists};
@@ -35,6 +37,27 @@ impl std::fmt::Display for MergeConflict {
 }
 
 impl std::error::Error for MergeConflict {}
+
+/// Vérifie que la branche distante pointe toujours sur le commit approuvé
+/// par la revue (`approved`) et renvoie ce commit, seul à merger.
+fn check_approved<'a>(branch: &str, approved: &'a str, remote_head: &str) -> Result<&'a str> {
+    let approved = approved.trim();
+    if approved.is_empty() {
+        bail!(
+            "No approved commit is recorded for `{branch}` (approved before this check existed, or the branch \
+             changed since): review the diff and approve the task again."
+        );
+    }
+    let remote_head = remote_head.trim();
+    if !remote_head.eq_ignore_ascii_case(approved) {
+        bail!(
+            "Branch `{branch}` moved after the approval: approved commit `{approved}`, the branch is now at \
+             `{remote_head}`. Commits pushed after the approval were not reviewed, so nothing was merged: review \
+             the diff again and approve the task to deploy it."
+        );
+    }
+    Ok(approved)
+}
 
 /// Résultat d'un déploiement réussi.
 struct Deployed {
@@ -69,8 +92,12 @@ fn merge_and_push(ctx: &Ctx, task: &TaskDetail, repo: &Path, base: &str, dry_run
             if !remote_branch_exists(repo, branch) {
                 bail!("Branch `{branch}` is not on the remote: nothing was pushed, so there is nothing to deploy. Move the task back to To do.");
             }
-            let message = format!("Merge task #{id}: {}\n\nBranch: {branch}", task.summary.title);
-            if let Err(e) = git(&wt, &["merge", "--no-ff", "-m", &message, &format!("origin/{branch}")]) {
+            // Seul le commit approuvé est déployé : un push sur la branche
+            // après l'approbation n'a pas été relu.
+            let remote_head = git(repo, &["rev-parse", "--verify", &format!("refs/remotes/origin/{branch}^{{commit}}")])?;
+            let approved = check_approved(branch, &task.approved_sha, &remote_head)?;
+            let message = format!("Merge task #{id}: {}\n\nBranch: {branch} ({approved})", task.summary.title);
+            if let Err(e) = git(&wt, &["merge", "--no-ff", "-m", &message, approved]) {
                 let files = git(&wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
                 let _ = git(&wt, &["merge", "--abort"]);
                 let detail = if files.trim().is_empty() {
@@ -297,5 +324,24 @@ pub fn deploy_and_report(ctx: &Ctx, task: TaskDetail, project: &Project, repo: &
     };
     if let Err(e) = report {
         eprintln!("[#{id}] could not update the board: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_approved;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn only_the_approved_commit_is_deployed() {
+        assert_eq!(check_approved("b", SHA, &format!("{SHA}\n")).unwrap(), SHA);
+        // Push après l'approbation : refusé, message explicite.
+        let other = "1123456789abcdef0123456789abcdef01234567";
+        let e = check_approved("b", SHA, other).unwrap_err().to_string();
+        assert!(e.contains("moved after the approval") && e.contains(SHA) && e.contains(other), "{e}");
+        // Aucun commit figé (approbation ancienne, branche changée) : refusé.
+        let e = check_approved("b", "", SHA).unwrap_err().to_string();
+        assert!(e.contains("No approved commit"), "{e}");
     }
 }

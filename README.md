@@ -61,8 +61,27 @@ these transitions are reserved for humans (enforced by the server).
   attachments (SQLite BLOB, 10 MB max) and **log** (comments, agent reports,
   reviews, state changes, deployment logs).
 - **Review**: on the task page and on the **diff** page (branch vs base since
-  the fork point, cached clone per project, with syntax highlighting),
-  *Approve* / *Request changes* panel. "To review" badge in the navigation.
+  the fork point, cached clone per project), *Approve* / *Request changes*
+  panel. "To review" badge in the navigation. The diff page has two tabs:
+  - **Code quality** (default), computed on the code added by the branch:
+    - **complexity** of every touched function — cyclomatic and cognitive
+      (SonarSource), with the change from the base branch (Rust, Go, JS/TS,
+      C-like languages, Python);
+    - **duplication** rate of the added lines, and the blocks identical or
+      very close (identifiers and literals aside) to code elsewhere in the
+      branch or the repository;
+    - **security (SAST)**: pattern rules on the added lines — hard-coded
+      secrets (masked), SQL / shell injection, `eval`, XSS sinks, unsafe
+      deserialization, disabled TLS checks, weak crypto… with severity and
+      CWE. A line containing `nosec` or `sast-ignore` is skipped, a file
+      containing `sast-ignore-file` too.
+
+    Every item takes **review comments** (no page reload): they go to the
+    task log with their location, so the agent reads them when the task
+    comes back. The analysis is lexical (no parser): approximate, and SAST
+    findings are to be confirmed by reading the code.
+  - **Diff**: the files with syntax highlighting; quality items link to their
+    file.
 - **Shared projects**: git repository (+ personal token for a private https
   repository), base branch (main/master by default), `publish` name and
   **agent**: the worker's default, Claude Code, pi, or *None* — a project

@@ -7,6 +7,7 @@ mod diff_jobs;
 mod files;
 mod git_diff;
 mod highlight;
+mod login_limit;
 mod markdown;
 mod mcp;
 mod notify;
@@ -40,6 +41,7 @@ pub type Conn = r2d2::PooledConnection<SqliteConnectionManager>;
 pub struct AppState {
     pub db: Pool,
     pub key: Key,
+    pub login_limiter: std::sync::Arc<login_limit::LoginLimiter>,
 }
 
 impl AppState {
@@ -113,7 +115,11 @@ async fn main() -> anyhow::Result<()> {
         seed_default_admin(&conn)?;
     }
 
-    let state = AppState { db: pool, key };
+    let state = AppState {
+        db: pool,
+        key,
+        login_limiter: Default::default(),
+    };
 
     // REGISTRATION=0 désactive l'auto-inscription (routes /register) ;
     // activée par défaut (utile pour le dev local).
@@ -207,7 +213,12 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3003".into());
     println!("Tikedenn on http://{addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, router).await?;
+    // ConnectInfo : adresse du pair, pour la limite de tentatives de /login.
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -222,7 +233,7 @@ fn seed_default_admin(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let mut bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut bytes);
     let password: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let hash = auth::hash_password(&password)
+    let hash = auth::hash_password_sync(&password)
         .ok_or_else(|| anyhow::anyhow!("could not hash the admin password"))?;
     conn.execute(
         "INSERT INTO users (username, email, pass_hash, is_admin) VALUES ('admin', 'admin@localhost', ?1, 1)",

@@ -5,8 +5,10 @@ use argon2::{
     Argon2,
 };
 use askama::Template;
+use crate::login_limit;
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Redirect, Response},
     Form,
 };
@@ -15,6 +17,8 @@ use rand::RngCore;
 use rusqlite::Connection;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 #[derive(Clone)]
 pub struct CurrentUser {
@@ -100,14 +104,69 @@ pub fn current_user(state: &AppState, jar: &SignedCookieJar) -> Option<CurrentUs
     .ok()
 }
 
-/// Hachage Argon2 d'un mot de passe (utilisé par l'inscription et
-/// l'administration).
-pub fn hash_password(password: &str) -> Option<String> {
+/// Hachage Argon2 d'un mot de passe, synchrone : coûteux en CPU (et ~19 Mio
+/// de mémoire), à n'appeler hors de la boucle async que via
+/// [`hash_password`] (seule exception : le compte admin créé au démarrage).
+pub fn hash_password_sync(password: &str) -> Option<String> {
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .ok()
         .map(|h| h.to_string())
+}
+
+/// Vérification Argon2 synchrone (même remarque que [`hash_password_sync`]).
+fn verify_password_sync(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash)
+        .is_ok_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+/// Borne le nombre de calculs Argon2 simultanés (CPU et mémoire) : sans elle,
+/// une rafale de requêtes occuperait tout le pool `spawn_blocking`.
+fn argon2_permits() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get());
+        tokio::sync::Semaphore::new(n)
+    })
+}
+
+/// Exécute un calcul Argon2 sur le pool de threads bloquants, sans bloquer
+/// un worker tokio. `None` si la tâche a paniqué.
+async fn run_argon2<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let _permit = argon2_permits().acquire().await.ok()?;
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+/// Hachage Argon2 d'un mot de passe (inscription, administration), hors de la
+/// boucle async.
+pub async fn hash_password(password: &str) -> Option<String> {
+    let password = password.to_string();
+    run_argon2(move || hash_password_sync(&password)).await.flatten()
+}
+
+/// Vérifie `password` contre le hachage `hash`, hors de la boucle async.
+/// Sans hachage (compte inconnu), un hachage factice est vérifié pour que la
+/// réponse prenne le même temps, et le résultat est toujours faux.
+pub async fn verify_password(password: &str, hash: Option<String>) -> bool {
+    let password = password.to_string();
+    run_argon2(move || match hash {
+        Some(h) => verify_password_sync(&password, &h),
+        None => {
+            verify_password_sync(&password, dummy_hash());
+            false
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Hachage factice vérifié quand l'identifiant ne correspond à aucun compte
+/// (pas d'énumération des comptes par le temps de réponse). Calculé une fois,
+/// depuis un thread bloquant.
+fn dummy_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| hash_password_sync("tikedenn-dummy-password").unwrap_or_default())
 }
 
 fn session_cookie(token: String) -> Cookie<'static> {
@@ -226,7 +285,7 @@ pub async fn register(
     if f.password.len() < 8 {
         return fail("Password must be at least 8 characters long.");
     }
-    let hash = match hash_password(&f.password) {
+    let hash = match hash_password(&f.password).await {
         Some(h) => h,
         None => return fail("Internal error."),
     };
@@ -254,41 +313,55 @@ pub struct LoginForm {
 
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     jar: SignedCookieJar,
     Form(f): Form<LoginForm>,
 ) -> Response {
-    let fail = || {
+    let fail = |msg: &str| {
         render(&AuthFormTemplate {
             user: None,
             is_register: false,
             next: f.next.clone(),
-            error: Some("Invalid credentials.".to_string()),
+            error: Some(msg.to_string()),
         })
     };
+    let invalid = || fail("Invalid credentials.");
     let conn = match state.db.get() {
         Ok(c) => c,
-        Err(_) => return fail(),
+        Err(_) => return invalid(),
     };
-    let row: Result<(i64, String), _> = conn.query_row(
-        "SELECT id, pass_hash FROM users WHERE username = ?1 OR email = ?1",
-        [f.username.trim()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    );
-    let (uid, hash) = match row {
-        Ok(v) => v,
-        Err(_) => return fail(),
-    };
-    let parsed = match PasswordHash::new(&hash) {
-        Ok(p) => p,
-        Err(_) => return fail(),
-    };
-    if Argon2::default()
-        .verify_password(f.password.as_bytes(), &parsed)
-        .is_err()
-    {
-        return fail();
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, pass_hash FROM users WHERE username = ?1 OR email = ?1",
+            [f.username.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let keys = [
+        login_limit::Key::Ip(login_limit::client_ip(peer, &headers)),
+        login_limit::account_key(row.as_ref().map(|r| r.0), &f.username),
+    ];
+    // Bloqué : refus immédiat, sans calcul Argon2.
+    if state.login_limiter.is_locked(&keys) {
+        return fail(login_limit::LOCKED_MESSAGE);
     }
-    start_session(&conn, jar, uid, &f.next).unwrap_or_else(fail)
+    // La connexion au pool est rendue pendant le calcul Argon2.
+    drop(conn);
+    let ok = verify_password(&f.password, row.as_ref().map(|r| r.1.clone())).await;
+    let uid = match row {
+        Some((uid, _)) if ok => uid,
+        _ => {
+            state.login_limiter.record_failure(&keys);
+            return invalid();
+        }
+    };
+    state.login_limiter.record_success(uid);
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(_) => return invalid(),
+    };
+    start_session(&conn, jar, uid, &f.next).unwrap_or_else(invalid)
 }
 
 /// Déconnexion : la session est supprimée côté serveur (le cookie, même
@@ -411,6 +484,16 @@ mod tests {
         assert_eq!(revoke_sessions(&conn, 1, None).unwrap(), 1);
         assert_eq!(session_user(&conn, &a2), None);
         assert_eq!(session_user(&conn, &b), Some(2));
+    }
+
+    #[tokio::test]
+    async fn argon2_hash_and_verify_run_off_the_async_loop() {
+        let h = hash_password("correct horse").await.unwrap();
+        assert!(verify_password("correct horse", Some(h.clone())).await);
+        assert!(!verify_password("wrong", Some(h)).await);
+        assert!(!verify_password("x", Some("not a hash".into())).await);
+        // Compte inconnu : toujours faux, même avec le mot de passe factice.
+        assert!(!verify_password("tikedenn-dummy-password", None).await);
     }
 
     #[test]

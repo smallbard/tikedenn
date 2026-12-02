@@ -19,7 +19,7 @@ or through the MCP server. Each token is an agent identity: its actions appear a
 </div>
 {% endif %}
 
-<form method="post" action="/settings/tokens" class="rowform">
+<form method="post" action="/settings/tokens" class="rowform">{% include "csrf_field.html" %}
   <input name="name" placeholder="Token name, e.g. claude@laptop" required maxlength="64" pattern="[A-Za-z0-9@._\-]+" class="grow">
   <select name="scope">
     <option value="write">Read &amp; write</option>
@@ -40,7 +40,7 @@ or through the MCP server. Each token is an agent identity: its actions appear a
     <td>{{ t.created_at }}</td>
     <td>{% if let Some(u) = t.last_used_at %}{{ u }}{% else %}never{% endif %}</td>
     <td>
-      <form method="post" action="/settings/tokens/{{ t.id }}/delete" onsubmit="return confirm('Revoke this token? Agents using it will lose access.')">
+      <form method="post" action="/settings/tokens/{{ t.id }}/delete" onsubmit="return confirm('Revoke this token? Agents using it will lose access.')">{% include "csrf_field.html" %}
         <button class="linklike danger">Revoke</button>
       </form>
     </td>

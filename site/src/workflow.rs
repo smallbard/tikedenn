@@ -707,7 +707,7 @@ mod tests {
     }
 
     fn user() -> CurrentUser {
-        CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0 }
+        CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() }
     }
 
     fn agent(name: &str) -> Actor {

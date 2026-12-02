@@ -1,0 +1,1 @@
+{# Jeton CSRF de la session, à placer en tête de chaque formulaire POST (voir csrf.rs). #}{% if let Some(u) = user %}<input type="hidden" name="_csrf" value="{{ u.csrf }}">{% endif %}

@@ -213,7 +213,7 @@ pub async fn require_token(State(state): State<AppState>, mut req: Request, next
                         r.get(0)?,
                         r.get(1)?,
                         r.get(2)?,
-                        CurrentUser { id: r.get(3)?, username: r.get(4)?, is_admin: r.get(5)?, to_review: 0 },
+                        CurrentUser { id: r.get(3)?, username: r.get(4)?, is_admin: r.get(5)?, to_review: 0, csrf: String::new() },
                     ))
                 },
             )

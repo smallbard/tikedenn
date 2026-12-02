@@ -12,14 +12,14 @@
     <td>{{ u.created_at }}</td>
     <td>{{ u.tasks }}</td>
     <td>
-      <form method="post" action="/admin/users/{{ u.id }}/password" class="rowform">
+      <form method="post" action="/admin/users/{{ u.id }}/password" class="rowform">{% include "csrf_field.html" %}
         <input name="password" type="password" placeholder="New password" minlength="8" required>
         <button title="Set a new password for this account">Set</button>
       </form>
     </td>
     <td>
       {% if !u.is_self %}
-      <form method="post" action="/admin/users/{{ u.id }}/delete" onsubmit="return confirm('Delete this user? Their git and API tokens will be deleted; the tasks they created stay on the shared board.')">
+      <form method="post" action="/admin/users/{{ u.id }}/delete" onsubmit="return confirm('Delete this user? Their git and API tokens will be deleted; the tasks they created stay on the shared board.')">{% include "csrf_field.html" %}
         <button class="linklike danger">Delete</button>
       </form>
       {% endif %}

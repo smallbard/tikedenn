@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if let Some(u) = user %}<meta name="csrf-token" content="{{ u.csrf }}">{% endif %}
   <title>{% block title %}Tikedenn{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/htmx.min.js" defer></script>
@@ -21,7 +22,7 @@
     <a href="/settings/tokens" title="API tokens for AI agents (tkd CLI, MCP)">Agents</a>
     {% if u.is_admin %}<a href="/admin/users">Admin</a>{% endif %}
     <span class="who">{{ u.username }}</span>
-    <form method="post" action="/logout"><button class="linklike">Log out</button></form>
+    <form method="post" action="/logout">{% include "csrf_field.html" %}<button class="linklike">Log out</button></form>
   {% else %}
     <a href="/login">Log in</a>
     <!-- Lien masqué quand REGISTRATION=0 (route /register absente). -->
@@ -33,6 +34,11 @@
 </main>
 <!-- Affiche une alerte quand une requête htmx échoue (4xx/5xx). -->
 <script>
+// Jeton CSRF sur toutes les requêtes htmx (voir csrf.rs ; fetch : tkdCsrf()).
+document.body.addEventListener('htmx:configRequest', function (e) {
+  var t = tkdCsrf();
+  if (t) e.detail.headers['X-CSRF-Token'] = t;
+});
 document.body.addEventListener('htmx:responseError', function (e) {
   var r = e.detail && e.detail.response;
   if (r) alert((r.responseText || r.statusText || 'Request failed').trim());

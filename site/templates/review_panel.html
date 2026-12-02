@@ -18,13 +18,13 @@
   </details>
   {% endif %}
   <div class="review-actions">
-    <form method="post" action="/tasks/{{ task.id }}/approve">
+    <form method="post" action="/tasks/{{ task.id }}/approve">{% include "csrf_field.html" %}
       <input type="hidden" name="filter" value="{{ filter }}">
       {% if !head_sha.is_empty() %}<input type="hidden" name="sha" value="{{ head_sha }}">{% endif %}
       <textarea name="body" rows="2" placeholder="Optional comment"></textarea>
       <button type="submit" class="approve" title="Only {% if head_sha.is_empty() %}the current head of the branch{% else %}commit {{ head_sha }}{% endif %} will be deployed">Approve → deploy</button>
     </form>
-    <form method="post" action="/tasks/{{ task.id }}/request-changes">
+    <form method="post" action="/tasks/{{ task.id }}/request-changes">{% include "csrf_field.html" %}
       <input type="hidden" name="filter" value="{{ filter }}">
       <textarea name="body" rows="2" required placeholder="Which changes are needed? (the agent will read this)"></textarea>
       <button type="submit" class="reject">Request changes → todo</button>

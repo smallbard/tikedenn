@@ -7,7 +7,7 @@
 
 {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
 
-<form method="post" action="/tasks" class="new-task">
+<form method="post" action="/tasks" class="new-task">{% include "csrf_field.html" %}
   <input type="hidden" name="filter" value="{{ selected_project }}">
   <input name="title" placeholder="Task title…" required maxlength="200" class="grow" autofocus>
   <div class="field-row">

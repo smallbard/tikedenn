@@ -240,6 +240,8 @@ pub fn quality_notes(conn: &rusqlite::Connection, task_id: i64) -> rusqlite::Res
 #[derive(Template)]
 #[template(path = "quality_notes.html")]
 pub struct QualityNotesTemplate {
+    /// Pour le jeton CSRF du formulaire du fragment.
+    pub user: Option<CurrentUser>,
     pub qn_task: i64,
     pub qn_id: String,
     pub qn_anchor: String,
@@ -306,12 +308,13 @@ pub async fn add_quality_note(
     if status_of(&conn, id)?.is_none() {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    workflow::log_anchored(&conn, id, &Actor::Human(user), "comment", &format!("{context}\n\n{body}"), anchor)?;
+    workflow::log_anchored(&conn, id, &Actor::Human(user.clone()), "comment", &format!("{context}\n\n{body}"), anchor)?;
     if !htmx {
         return Ok(Redirect::to(&format!("/tasks/{id}/diff")).into_response());
     }
     let notes = quality_notes(&conn, id)?.remove(anchor).unwrap_or_default();
     Ok(render(&QualityNotesTemplate {
+        user: Some(user),
         qn_task: id,
         qn_id: dom_id(anchor),
         qn_anchor: anchor.to_string(),

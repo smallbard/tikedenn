@@ -9,12 +9,12 @@
   <div class="agents-bar{% if suspension.is_some() %} suspended{% endif %}">
     {% if let Some(s) = suspension %}
     <span>⏸ <strong>Agents suspended</strong> by {{ s.by }} since {{ s.since }} UTC: they finish their current tasks but take no new ones from To do.</span>
-    <form method="post" action="/agents/resume">
+    <form method="post" action="/agents/resume">{% include "csrf_field.html" %}
       <input type="hidden" name="filter" value="{{ selected_project }}">
       <button type="submit" class="btn">Resume agents</button>
     </form>
     {% else %}
-    <form method="post" action="/agents/suspend">
+    <form method="post" action="/agents/suspend">{% include "csrf_field.html" %}
       <input type="hidden" name="filter" value="{{ selected_project }}">
       <button type="submit" class="btn btn-ghost" title="Agents finish their current tasks but take no new ones until you resume them">⏸ Suspend agents</button>
     </form>

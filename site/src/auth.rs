@@ -27,6 +27,9 @@ pub struct CurrentUser {
     pub is_admin: bool,
     /// Tâches en attente de revue (badge de la navigation).
     pub to_review: i64,
+    /// Jeton CSRF de la session (champ `_csrf` des formulaires, en-tête
+    /// `X-CSRF-Token` des requêtes fetch/htmx ; voir csrf.rs).
+    pub csrf: String,
 }
 
 /// Nom du cookie de session (jeton aléatoire, voir `sessions` dans db.rs).
@@ -88,6 +91,7 @@ pub fn current_user(state: &AppState, jar: &SignedCookieJar) -> Option<CurrentUs
     let token = session_token(jar)?;
     let conn = state.db.get().ok()?;
     let uid = session_user(&conn, &token)?;
+    let csrf = crate::csrf::token(&state.key, &token);
     conn.query_row(
         "SELECT id, username, is_admin, (SELECT COUNT(*) FROM tasks WHERE status = 'review')
          FROM users WHERE id = ?1",
@@ -98,6 +102,7 @@ pub fn current_user(state: &AppState, jar: &SignedCookieJar) -> Option<CurrentUs
                 username: r.get(1)?,
                 is_admin: r.get(2)?,
                 to_review: r.get(3)?,
+                csrf,
             })
         },
     )

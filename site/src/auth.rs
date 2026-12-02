@@ -175,9 +175,14 @@ pub async fn register_form(Query(q): Query<NextQuery>) -> Response {
 }
 
 /// Cible de redirection locale uniquement (pas d'open redirect) : un chemin
-/// absolu, mais ni `//hote` ni `/\hote` (interprétés comme URL externes).
+/// absolu simple. Refusés : `//hote` (URL relative au schéma), tout `\`
+/// (que les navigateurs traitent comme `/`, d'où `/\hote`) et tout caractère
+/// de contrôle (les navigateurs retirent TAB/LF/CR des URL : `/\t/hote`
+/// deviendrait `//hote`).
 fn is_local_path(n: &str) -> bool {
-    n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\")
+    n.starts_with('/')
+        && !n.starts_with("//")
+        && !n.chars().any(|c| c == '\\' || c.is_control())
 }
 
 fn auth_redirect(next: &Option<String>) -> Response {
@@ -311,6 +316,39 @@ mod tests {
         assert!(!is_local_path("/\\evil.com"));
         assert!(!is_local_path("https://evil.com"));
         assert!(!is_local_path(""));
+    }
+
+    #[test]
+    fn control_chars_and_backslashes_are_rejected_in_redirect_targets() {
+        // `next` arrive décodé : `/%09/evil.com` devient `/\t/evil.com`.
+        assert!(!is_local_path("/\t/evil.com"));
+        assert!(!is_local_path("/\n/evil.com"));
+        assert!(!is_local_path("/\r/evil.com"));
+        assert!(!is_local_path("/\t\n/evil.com"));
+        assert!(!is_local_path("/\u{7f}/evil.com"));
+        assert!(!is_local_path("/\u{85}/evil.com"));
+        assert!(!is_local_path("/\\\\evil.com"));
+        assert!(!is_local_path("/a\\..\\evil.com"));
+        assert!(!is_local_path("//evil.com"));
+        assert!(is_local_path("/tasks/3/edit?x=1"));
+    }
+
+    #[test]
+    fn percent_encoded_attacks_in_next_are_rejected_after_decoding() {
+        #[derive(Deserialize)]
+        struct Q {
+            next: String,
+        }
+        let next = |uri: &str| {
+            axum::extract::Query::<Q>::try_from_uri(&uri.parse().unwrap())
+                .unwrap()
+                .0
+                .next
+        };
+        assert!(!is_local_path(&next("/login?next=/%09/evil.com")));
+        assert!(!is_local_path(&next("/login?next=/%0A/evil.com")));
+        assert!(!is_local_path(&next("/login?next=/%5Cevil.com")));
+        assert!(is_local_path(&next("/login?next=/tasks/3/edit%3Fx%3D1")));
     }
 
     fn setup() -> Connection {

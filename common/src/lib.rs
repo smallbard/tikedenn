@@ -94,6 +94,26 @@ pub fn task_branch_name(id: i64, title: &str) -> String {
     }
 }
 
+/// Vrai si `branch` désigne la branche de base d'un projet dont la branche
+/// configurée est `default_branch` (vide = main, sinon master) : une tâche
+/// ne doit jamais travailler dessus (le worker la réinitialiserait, y
+/// pousserait sans revue ou la supprimerait). Comparaison insensible à la
+/// casse (systèmes de fichiers qui l'ignorent) et au préfixe `refs/heads/`.
+pub fn is_base_branch(branch: &str, default_branch: &str) -> bool {
+    let norm = |b: &str| {
+        let b = b.trim();
+        b.strip_prefix("refs/heads/").unwrap_or(b).to_ascii_lowercase()
+    };
+    let branch = norm(branch);
+    if branch.is_empty() {
+        return false;
+    }
+    match norm(default_branch).as_str() {
+        "" => branch == "main" || branch == "master",
+        base => branch == base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +151,19 @@ mod tests {
         assert_eq!(task_branch_name(7, "Édition"), "task/7-dition");
         assert_eq!(task_branch_name(3, "!!!"), "task/3");
         assert!(task_branch_name(1, &"a".repeat(100)).len() <= 48);
+    }
+
+    #[test]
+    fn base_branches() {
+        for b in ["main", "master", " Main ", "refs/heads/main"] {
+            assert!(is_base_branch(b, ""), "{b}");
+        }
+        assert!(!is_base_branch("", ""));
+        assert!(!is_base_branch("task/1-main", ""));
+        assert!(!is_base_branch("mainline", ""));
+        assert!(is_base_branch("develop", "develop"));
+        assert!(is_base_branch("Develop", " develop "));
+        // Base configurée : main n'est plus la base du projet.
+        assert!(!is_base_branch("main", "develop"));
     }
 }

@@ -149,8 +149,12 @@ fn publish(ctx: &Ctx, id: i64, name: &str, dir: &Path) -> Result<String> {
 fn deploy(ctx: &Ctx, task: &TaskDetail, project: &Project, repo: &Path, dry_run: bool) -> Result<Deployed> {
     let id = task.summary.id;
     let base = base_branch(repo, project)?;
-    let (wt, head) = merge_and_push(ctx, task, repo, &base, dry_run)?;
+    // Avant toute opération git : l'erreur renvoie la tâche en revue.
     let branch = task.summary.branch.trim();
+    if !branch.is_empty() {
+        git::ensure_not_base(branch, &base, project)?;
+    }
+    let (wt, head) = merge_and_push(ctx, task, repo, &base, dry_run)?;
     let mut summary = if branch.is_empty() {
         format!("No branch to merge; `{base}` is at {head}.")
     } else if dry_run {
@@ -330,7 +334,36 @@ pub fn deploy_and_report(ctx: &Ctx, task: TaskDetail, project: &Project, repo: &
 
 #[cfg(test)]
 mod tests {
-    use super::check_approved;
+    use super::{check_approved, deploy};
+    use crate::client::Client;
+    use crate::config::Config;
+    use crate::worker::Ctx;
+    use tikedenn_common::api::{Project, TaskDetail};
+
+    #[test]
+    fn a_task_on_the_base_branch_is_never_deployed() {
+        let cfg = Config { url: "http://127.0.0.1:9".into(), token: "t".into(), ..Config::default() };
+        let ctx = Ctx::new(cfg.clone(), Client::new(&cfg).unwrap(), "u/a".into());
+        let project = Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: "develop".into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let task: TaskDetail = serde_json::from_value(serde_json::json!({
+            "id": 5, "title": "t", "status": "deploy", "priority": 0, "project_id": 1, "project": "p",
+            "branch": "develop", "claimed_by": null, "claimed_until": null, "claim_active": false,
+            "blocked_by": [], "updated_at": "", "description": "", "acceptance": "", "created_by": null,
+            "created_at": "", "depends_on": [], "repo": null, "files": [], "log": [], "approved_sha": "",
+        }))
+        .unwrap();
+        // Refusé avant toute opération git (le dépôt n'existe même pas).
+        let missing = std::env::temp_dir().join("tkd-no-such-repo");
+        let e = deploy(&ctx, &task, &project, &missing, false).err().unwrap().to_string();
+        assert!(e.contains("base branch"), "{e}");
+    }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 

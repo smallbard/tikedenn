@@ -11,6 +11,7 @@ use crate::web::{render, AppError, AppResult};
 use crate::workflow::{self, Actor, WfError};
 use crate::AppState;
 use askama::Template;
+use tikedenn_common::is_base_branch;
 use axum::{
     extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
@@ -113,6 +114,12 @@ async fn head_of(task: &TaskRow) -> Result<Option<String>, String> {
         return Err("invalid branch name.".into());
     }
     let project = task.project.as_ref().ok_or("the task has a branch but no project (git repository).")?;
+    if is_base_branch(&branch, &project.default_branch) {
+        return Err(format!(
+            "the task branch `{branch}` is the base branch of the project: nothing to review or merge. \
+             Set a dedicated branch on the task."
+        ));
+    }
     let repo_url = project.git_repo.trim().to_string();
     if !is_safe_repo_url(&repo_url) {
         return Err("the project has no valid git repository.".into());

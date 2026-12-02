@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tikedenn_common::api::Project;
-use tikedenn_common::normalize_repo_url;
+use tikedenn_common::{is_base_branch, normalize_repo_url};
 
 /// Lance `git -C dir args…` et renvoie sa sortie standard (sans espaces
 /// de fin) ; l'erreur contient la sortie d'erreur de git.
@@ -88,6 +88,22 @@ pub fn base_branch(repo: &Path, project: &Project) -> Result<String> {
     bail!("No base branch (origin/main or origin/master) in {}", repo.display())
 }
 
+/// Garde-fou avant toute opération git sur la branche d'une tâche : elle ne
+/// doit pas être la branche de base (`base`, celle configurée sur le projet,
+/// ou main/master à défaut), sans quoi le worker réinitialiserait la base
+/// locale (`worktree add -B`), y pousserait sans revue ou la supprimerait.
+pub fn ensure_not_base(branch: &str, base: &str, project: &Project) -> Result<()> {
+    let b = branch.trim();
+    if is_base_branch(b, &project.default_branch) || is_base_branch(b, base) {
+        bail!(
+            "The task branch `{b}` is the base branch of project {} (`{base}`): the worker never works on, \
+             pushes or deletes the base branch. Set a dedicated branch on the task (e.g. `tkd branch <id> task/<id>-<title>`).",
+            project.name
+        );
+    }
+    Ok(())
+}
+
 /// Branche courante (None en HEAD détachée).
 pub fn current_branch(dir: &Path) -> Option<String> {
     git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()
@@ -125,7 +141,28 @@ pub fn find_local_repo(cfg: &Config, project: &Project) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_lock_error;
+    use super::{ensure_not_base, is_lock_error};
+    use tikedenn_common::api::Project;
+
+    #[test]
+    fn task_branches_must_differ_from_the_base() {
+        let project = |base: &str| Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: base.into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        };
+        let e = ensure_not_base("main", "main", &project("")).unwrap_err().to_string();
+        assert!(e.contains("base branch"), "{e}");
+        // Sans base configurée, main et master sont refusées quelle que soit
+        // celle trouvée sur le remote.
+        assert!(ensure_not_base("master", "main", &project("")).is_err());
+        assert!(ensure_not_base("develop", "develop", &project("develop")).is_err());
+        assert!(ensure_not_base("task/1-x", "main", &project("")).is_ok());
+        assert!(ensure_not_base("main", "develop", &project("develop")).is_ok());
+    }
 
     #[test]
     fn detects_ref_lock_errors() {

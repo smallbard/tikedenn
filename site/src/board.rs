@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use std::collections::HashMap;
 use tikedenn_common::api::{LogEntry, TaskDetail, TaskSummary};
-use tikedenn_common::{is_valid_status, priority_label, DEFAULT_PRIORITY, NO_AGENT, PRIORITIES};
+use tikedenn_common::{is_base_branch, is_valid_status, priority_label, DEFAULT_PRIORITY, NO_AGENT, PRIORITIES};
 
 /// Un état du tableau (valeur en BDD + libellé affiché).
 pub struct Status {
@@ -708,6 +708,19 @@ pub fn validate_task(
     let Some(project_id) = resolve_project(conn, project.unwrap_or(0))? else {
         return Ok(Err("Unknown project.".into()));
     };
+    // Une tâche ne travaille jamais sur la branche de base de son projet
+    // (main/master si aucune n'est configurée) : le worker la réinitialiserait,
+    // y pousserait sans revue ou la supprimerait après le déploiement.
+    let base: String = match project_id {
+        Some(id) => conn.query_row("SELECT default_branch FROM projects WHERE id = ?1", [id], |r| r.get(0))?,
+        None => String::new(),
+    };
+    if is_base_branch(branch, &base) {
+        let base = if base.trim().is_empty() { "main/master".to_string() } else { format!("`{}`", base.trim()) };
+        return Ok(Err(format!(
+            "The task branch cannot be the base branch of the project ({base}): use a dedicated branch such as task/<id>-<title>."
+        )));
+    }
     if let Err(msg) = check_deps(conn, task_id, depends_on)? {
         return Ok(Err(msg));
     }

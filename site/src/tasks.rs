@@ -496,6 +496,9 @@ pub struct ValidTask {
     pub depends_on: Vec<i64>,
 }
 
+/// Champs normalisés par [`validate_task`] : titre, projet, branche.
+pub type CheckedFields = (String, Option<i64>, String);
+
 /// Valide les champs d'une tâche (`task_id` = 0 pour une création).
 /// `Ok(Err(msg))` : erreur de saisie à afficher ; `Err` : erreur BDD.
 pub fn validate_task(
@@ -506,7 +509,7 @@ pub fn validate_task(
     priority: i64,
     branch: &str,
     depends_on: &[i64],
-) -> rusqlite::Result<Result<(String, Option<i64>, String), String>> {
+) -> rusqlite::Result<Result<CheckedFields, String>> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 200 {
         return Ok(Err("Task title must be 1 to 200 characters.".into()));

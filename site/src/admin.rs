@@ -115,7 +115,7 @@ pub async fn set_password(
     Path(id): Path<i64>,
     Form(f): Form<PasswordForm>,
 ) -> AppResult {
-    let password = f.password.trim();
+    let password = f.password.as_str();
     if password.len() < 8 {
         return Ok(redirect_with_error(
             "/admin/users",

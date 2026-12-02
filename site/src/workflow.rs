@@ -255,7 +255,8 @@ pub fn fetch_log(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<LogEnt
 
 /// Change l'état d'une tâche. Un agent n'a droit qu'aux transitions de
 /// `agent_may_move` et ne peut pas toucher une tâche prise en charge par un
-/// autre ; un humain peut tout faire. Tout changement d'état libère la prise
+/// autre, ni prendre une tâche `todo` pendant la suspension des agents ; un
+/// humain peut tout faire. Tout changement d'état libère la prise
 /// en charge, sauf quand un agent passe lui-même la tâche en cours. `note`
 /// (rapport, erreur…) est ajoutée au journal.
 pub fn move_task(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<&str>) -> WfResult {
@@ -311,6 +312,11 @@ fn transition(conn: &Connection, actor: &Actor, id: i64, to: &str, note: Option<
         }
         if to == "progress" && !st.blocked_by.is_empty() {
             return Err(WfError::Conflict(blocked_message(&st.blocked_by)));
+        }
+        // Même règle que `claim` : pendant la suspension, un agent ne prend
+        // pas de nouvelle tâche (une tâche déjà en cours reste à lui).
+        if st.status == "todo" && to == "progress" && suspension(conn)?.is_some() {
+            return Err(WfError::Conflict(SUSPENDED_MESSAGE.into()));
         }
     }
     if st.status != to {
@@ -534,6 +540,12 @@ mod tests {
         // Tâche en cours : bail renouvelé ; déploiement : toujours pris.
         assert!(!claim(&conn, &a, 2, None, None).unwrap());
         assert_eq!(claim_next(&conn, &a, &[], "deploy", None).unwrap(), Some(4));
+        // Pas de contournement par un changement d'état todo → progress…
+        assert!(matches!(move_task(&conn, &a, 1, "progress", None), Err(WfError::Conflict(m)) if m == SUSPENDED_MESSAGE));
+        assert_eq!(status(&conn, 1), "todo");
+        // … mais la tâche en cours reste à l'agent (reprise, puis revue).
+        move_task(&conn, &a, 2, "progress", None).unwrap();
+        move_task(&conn, &a, 2, "review", Some("done")).unwrap();
         // Un humain peut toujours prendre une tâche todo.
         assert!(claim(&conn, &Actor::Human(user()), 1, None, None).unwrap());
         resume_agents(&conn).unwrap();

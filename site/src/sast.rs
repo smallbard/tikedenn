@@ -2,10 +2,12 @@
 //! Analyse statique de sécurité (SAST) des lignes ajoutées par une branche :
 //! règles par motifs (secrets en dur, injections SQL / commande, eval, XSS,
 //! désérialisation, TLS désactivé, cryptographie faible…), à la manière de
-//! semgrep / gitleaks en version minimale. Une ligne contenant `nosec`,
-//! `sast-ignore` ou `NOSONAR` est ignorée ; un fichier contenant
-//! `sast-ignore-file` aussi (ce fichier-ci : ses règles et tests se
-//! détecteraient eux-mêmes).
+//! semgrep / gitleaks en version minimale. Une ligne dont un commentaire
+//! contient `nosec`, `sast-ignore` ou `NOSONAR` est ignorée ; un fichier dont
+//! un commentaire contient `sast-ignore-file` aussi (ce fichier-ci : ses
+//! règles et tests se détecteraient eux-mêmes). Ces exclusions, comme les
+//! fichiers générés et les lignes trop longues, sont comptées et affichées
+//! (`Skipped`) : le relecteur voit ce qui n'a pas été analysé.
 
 use crate::highlight::CodeLine;
 use crate::quality::{lang_of, Lang};
@@ -23,9 +25,131 @@ pub struct AddedLines {
     pub ignored: bool,
 }
 
-/// Le fichier demande-t-il à être exclu de l'analyse ?
+/// Le fichier demande-t-il à être exclu de l'analyse (marqueur dans un
+/// commentaire) ?
 pub fn file_ignored(text: &str) -> bool {
-    text.contains(concat!("sast-ignore", "-file"))
+    text.lines().any(|l| comment_has_marker(l, FILE_MARKER))
+}
+
+const FILE_MARKER: &str = concat!("sast-ignore", "-file");
+/// Marqueurs d'exclusion d'une ligne.
+const LINE_MARKERS: &[&str] = &["nosec", "sast-ignore", "NOSONAR"];
+/// Au-delà (octets), une ligne n'est pas analysée (JSON minifié… : coût des
+/// motifs).
+const MAX_LINE_LEN: usize = 1000;
+
+/// Position du début du commentaire de la ligne, s'il y en a un : `//`,
+/// `/*`, `<!--`, `{#` hors chaîne, `#` ou `--` en début de mot hors chaîne
+/// (sauf `#[`, `#!`, `#include`…), ou ligne commençant par `*` ou `;`.
+/// Approximation sans connaissance du langage : une erreur ne fait que
+/// refuser un marqueur (la ligne reste analysée).
+fn comment_start(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('*') || trimmed.starts_with(';') {
+        return Some(line.len() - trimmed.len());
+    }
+    let b = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            // Octets : `i` n'est pas toujours une limite de caractère.
+            let rest = &b[i..];
+            let word_start = i == 0 || b[i - 1].is_ascii_whitespace();
+            if matches!(c, b'"' | b'\'' | b'`') {
+                quote = Some(c);
+            } else if [&b"//"[..], b"/*", b"<!--", b"{#"].iter().any(|p| rest.starts_with(p))
+                || (c == b'#'
+                    && word_start
+                    && ![&b"#["[..], b"#!", b"#include", b"#define", b"#if", b"#else", b"#endif", b"#pragma"]
+                        .iter()
+                        .any(|p| rest.starts_with(p)))
+                || (rest.starts_with(b"--") && word_start && rest.get(2).is_some_and(|ch| ch.is_ascii_whitespace()))
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Le commentaire de la ligne contient-il `marker` en tant que mot (pas
+/// dans un identifiant : `nosecure`, `is_nosec`) ?
+fn comment_has_marker(line: &str, marker: &str) -> bool {
+    let Some(start) = comment_start(line) else { return false };
+    let comment = &line[start..];
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    comment.match_indices(marker).any(|(i, _)| {
+        !comment[..i].ends_with(ident) && !comment[i + marker.len()..].starts_with(ident)
+    })
+}
+
+/// Raison pour laquelle une ligne ajoutée n'est pas analysée.
+fn line_skip_reason(line: &str) -> Option<&'static str> {
+    if line.len() > MAX_LINE_LEN {
+        Some("line longer than 1000 characters")
+    } else if LINE_MARKERS.iter().any(|m| comment_has_marker(line, m)) {
+        Some("nosec / sast-ignore / NOSONAR comment")
+    } else {
+        None
+    }
+}
+
+/// Fichier ou ligne exclu de l'analyse.
+pub struct SkippedItem {
+    pub path: String,
+    pub file_index: usize,
+    /// Ligne (0 pour un fichier entier).
+    pub line: usize,
+}
+
+/// Exclusions d'une même raison.
+pub struct SkipGroup {
+    pub reason: &'static str,
+    /// Fichiers (`true`) ou lignes.
+    pub files: bool,
+    pub items: Vec<SkippedItem>,
+}
+
+impl SkipGroup {
+    /// « 2 files skipped (reason) ».
+    pub fn label(&self) -> String {
+        let n = self.items.len();
+        let what = match (self.files, n) {
+            (true, 1) => "file",
+            (true, _) => "files",
+            (false, 1) => "line",
+            (false, _) => "lines",
+        };
+        format!("{n} {what} skipped ({})", self.reason)
+    }
+}
+
+/// Tout ce qui n'a pas été analysé, par raison (groupes non vides).
+#[derive(Default)]
+pub struct Skipped {
+    pub groups: Vec<SkipGroup>,
+}
+
+pub const REASON_FILE_MARKER: &str = "sast-ignore-file comment";
+pub const REASON_GENERATED: &str = "lockfile, minified or vendored";
+pub const REASON_TOO_LARGE: &str = "diff too large to analyze";
+
+impl Skipped {
+    pub fn add(&mut self, reason: &'static str, files: bool, item: SkippedItem) {
+        match self.groups.iter_mut().find(|g| g.reason == reason) {
+            Some(g) => g.items.push(item),
+            None => self.groups.push(SkipGroup { reason, files, items: vec![item] }),
+        }
+    }
 }
 
 /// Langages auxquels une règle s'applique.
@@ -285,14 +409,27 @@ fn legacy_short_hash(s: &str) -> String {
 const MAX_FINDINGS: usize = 100;
 
 /// Analyse les lignes ajoutées ; renvoie les constats (triés par gravité,
-/// tronqués) et leur nombre total.
-pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
+/// tronqués), leur nombre total et les exclusions.
+pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize, Skipped) {
     let mut out = vec![];
     let mut seen = HashSet::new();
-    for f in files.iter().filter(|f| !f.ignored && !generated_file(&f.path)) {
+    let mut skipped = Skipped::default();
+    for f in files {
+        let file_reason = if f.ignored {
+            Some(REASON_FILE_MARKER)
+        } else if generated_file(&f.path) {
+            Some(REASON_GENERATED)
+        } else {
+            None
+        };
+        if let Some(reason) = file_reason {
+            skipped.add(reason, true, SkippedItem { path: f.path.clone(), file_index: f.file_index, line: 0 });
+            continue;
+        }
         let lang = lang_of(&f.path);
         for (n, text) in &f.lines {
-            if text.len() > 1000 || text.contains("nosec") || text.contains("sast-ignore") || text.contains("NOSONAR") {
+            if let Some(reason) = line_skip_reason(text) {
+                skipped.add(reason, false, SkippedItem { path: f.path.clone(), file_index: f.file_index, line: *n });
                 continue;
             }
             let comment = is_comment(text);
@@ -351,7 +488,7 @@ pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
     });
     let total = out.len();
     out.truncate(MAX_FINDINGS);
-    (out, total)
+    (out, total, skipped)
 }
 
 #[cfg(test)]
@@ -407,11 +544,84 @@ mod tests {
     }
 
     #[test]
+    fn markers_only_in_comments() {
+        // Marqueur de ligne dans un commentaire, quel que soit le langage.
+        for (path, line) in [
+            ("src/run.py", "os.system(cmd)  # nosec"),
+            ("src/run.py", "os.system(cmd)  # noqa, nosec: entrée fixe"),
+            ("web/a.js", "el.innerHTML = x; // nosec"),
+            ("web/a.js", "el.innerHTML = x; /* NOSONAR */"),
+            ("db.sql", "select 1 -- sast-ignore"),
+            ("t.html", "<div>{{ x|safe }}</div> <!-- nosec -->"),
+            ("t.html", "{{ x|safe }}{# nosec : échappé #}"),
+            ("web/a.js", "el.innerHTML = 'é'; // nosec — déjà échappé"),
+            ("src/run.py", "os.system(café)  # nosec"),
+        ] {
+            assert!(line_skip_reason(line).is_some(), "{line}");
+            assert!(rules_hit(path, line).is_empty(), "{line}");
+        }
+        // Hors commentaire : dans un identifiant, une chaîne, ou comme
+        // partie d'un mot.
+        for (path, line) in [
+            ("src/run.py", "nosec = 1; os.system(cmd)"),
+            ("src/run.py", "os.system(cmd_nosec)"),
+            ("src/run.py", r#"os.system("echo nosec")"#),
+            ("src/run.py", r#"os.system("echo # nosec")"#),
+            ("src/run.py", "os.system(cmd)  # nosecurity review"),
+            ("web/a.js", r#"el.innerHTML = "// nosec";"#),
+            ("src/a.rs", "let p = unsafe { *ptr }; let s = r#\"nosec\"#;"),
+        ] {
+            assert!(line_skip_reason(line).is_none(), "{line}");
+            assert!(!rules_hit(path, line).is_empty(), "{line}");
+        }
+        // Le gabarit réel qui s'en sert.
+        let tpl = r#"{% if cv_lines.is_empty() %}<p class="empty">x</p>{% else %}<pre class="q-code">{% for c in cv_lines.iter() %}<span class="{% if c.added %}add{% endif %}{% if c.mark %} hit{% endif %}"><i>{{ c.no }}</i>{{ c.html|safe }}</span>{% endfor %}</pre>{% endif %}{# nosec : HTML échappé par highlight.rs #}"#;
+        assert!(rules_hit("site/templates/code_view.html", tpl).is_empty());
+        // Exclusion de fichier : seulement dans un commentaire.
+        let m = FILE_MARKER;
+        assert!(file_ignored(&format!("fn a() {{}}\n// {m} : motifs de test\n")));
+        assert!(file_ignored(&format!("# {m}\nimport os\n")));
+        assert!(!file_ignored(&format!("let s = \"{m}\";\n")));
+        assert!(!file_ignored(&format!("let {}_x = 1; // my_{m}s\n", m.replace('-', "_"))));
+    }
+
+    #[test]
+    fn skipped_are_reported() {
+        let file = |path: &str, lines: Vec<&str>, ignored: bool| AddedLines {
+            path: path.into(),
+            file_index: 0,
+            lines: lines.into_iter().enumerate().map(|(i, l)| (i + 1, l.to_string())).collect(),
+            ignored,
+        };
+        let long = format!(r#"{{"a": "{}", "password": "hunter2hunter"}}"#, "x".repeat(1000));
+        let files = [
+            file("src/a.py", vec!["eval(x)", "os.system(cmd)  # nosec", "y = 1  # nosec"], false),
+            file("conf/min.json", vec![&long], false),
+            file("src/rules.py", vec!["eval(x)"], true),
+            file("web/app.min.js", vec!["eval(x)"], false),
+        ];
+        let (found, total, skipped) = scan(&files);
+        assert_eq!((found.len(), total), (1, 1));
+        let labels: Vec<String> = skipped.groups.iter().map(|g| g.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "2 lines skipped (nosec / sast-ignore / NOSONAR comment)",
+                "1 line skipped (line longer than 1000 characters)",
+                "1 file skipped (sast-ignore-file comment)",
+                "1 file skipped (lockfile, minified or vendored)",
+            ]
+        );
+        assert_eq!(skipped.groups[0].items.iter().map(|i| i.line).collect::<Vec<_>>(), [2, 3]);
+        assert!(scan(&[file("src/a.py", vec!["eval(x)"], false)]).2.groups.is_empty());
+    }
+
+    #[test]
     fn secrets_are_masked() {
         let tok = format!("ghp_{}", "a".repeat(36));
         let files =
             [AddedLines { path: "x.txt".into(), file_index: 0, lines: vec![(3, format!("token: {tok}"))], ignored: false }];
-        let (found, _) = scan(&files);
+        let (found, _, _) = scan(&files);
         assert_eq!(found.len(), 1);
         assert!(!found[0].snippet.contains(&tok) && !found[0].context.contains(&tok));
         assert!(found[0].snippet.contains("ghp_…[masked]"));

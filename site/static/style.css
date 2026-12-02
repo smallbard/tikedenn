@@ -533,6 +533,10 @@ a.q-card:hover { border-color: var(--muted); }
 a.q-card.active { border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
 .q-earlier { margin: -0.4rem 0 0.6rem; }
 .q-earlier summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; }
+.sast-skip { margin: 0.3rem 0; }
+.sast-skip summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; }
+.sast-skip ul { margin: 0.3rem 0 0.6rem; font-size: 0.85rem; }
+.q-skipped { color: #e0a95e; }
 .q-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
 .q-value { font-size: 1.15rem; font-weight: 600; display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .q-sub { color: var(--muted); font-size: 0.85rem; }

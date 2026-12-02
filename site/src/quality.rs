@@ -806,6 +806,8 @@ pub struct QualityReport {
     /// leur nombre total.
     pub findings: Vec<Finding>,
     pub findings_total: usize,
+    /// Fichiers et lignes non analysés par le SAST, par raison.
+    pub sast_skipped: crate::sast::Skipped,
     /// Commentaires de qualité dont l'élément n'apparaît plus.
     pub other_notes: Vec<Note>,
 }

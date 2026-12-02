@@ -40,6 +40,7 @@
       <span class="sev sev-low">{{ q.findings_of("low") }} low</span>
     </div>
     <div class="q-sub">Pattern rules on the added lines (secrets, injections, unsafe APIs…)</div>
+    {% for g in q.sast_skipped.groups %}<div class="q-sub q-skipped">{{ g.label() }}</div>{% endfor %}
   </a>
 </div>
 {% if !q.other_notes.is_empty() %}
@@ -138,7 +139,16 @@
 </section>
 
 <section class="tab-panel" data-panel="security" hidden>
-<p class="empty">Static analysis of the added lines by pattern rules — to confirm by reading the code. A line containing <code>nosec</code> or <code>sast-ignore</code> is skipped.</p>
+<p class="empty">Static analysis of the added lines by pattern rules — to confirm by reading the code. A line whose comment contains <code>nosec</code>, <code>sast-ignore</code> or <code>NOSONAR</code> is skipped, a file whose comment contains <code>sast-ignore-file</code> too.</p>
+{% for g in q.sast_skipped.groups %}
+<details class="sast-skip">
+<summary>{{ g.label() }}</summary>
+<ul class="sast-skipped">
+{% for it in g.items.iter().take(200) %}<li><a class="goto-file" href="#file-{{ it.file_index }}"{% if it.line > 0 %} data-line="{{ it.line }}" data-end="{{ it.line }}"{% endif %}>{{ it.path }}{% if it.line > 0 %}:{{ it.line }}{% endif %}</a></li>
+{% endfor %}{% if g.items.len() > 200 %}<li>… {{ g.items.len() - 200 }} more</li>{% endif %}
+</ul>
+</details>
+{% endfor %}
 {% if q.findings.is_empty() %}
 <p class="empty">No security issue detected in the added lines.</p>
 {% else %}

@@ -92,8 +92,10 @@ approving and requesting changes likewise only act on a task still in review.
   - **Security (SAST)**: pattern rules on the added lines — hard-coded
     secrets (masked), SQL / shell injection, `eval`, XSS sinks, unsafe
     deserialization, disabled TLS checks, weak crypto… with severity and CWE.
-    A line containing `nosec` or `sast-ignore` is skipped, a file containing
-    `sast-ignore-file` too;
+    A line whose comment contains `nosec`, `sast-ignore` or `NOSONAR` is
+    skipped, a file with a `sast-ignore-file` comment too; the card and tab
+    list what was skipped and why (markers, lockfiles / minified / vendored
+    files, lines over 1000 characters, diffs too large to analyze);
   - **Diff**: the files with syntax highlighting.
 
   Clicking a row **expands** it: the code concerned (highlighted, added lines

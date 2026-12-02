@@ -91,9 +91,9 @@ fn rules() -> &'static [RuleDef] {
             RuleDef { secret: true, ..rule("jwt", "medium", "Hard-coded JSON Web Token", "CWE-798", Scope::Any,
                 r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}") },
             RuleDef { secret: true, unless: Some(PLACEHOLDER), ..rule("hardcoded-secret", "high", "Hard-coded password or secret", "CWE-798", Scope::Any,
-                r#"(?i)\b[a-z_]*(password|passwd|pwd|secret|api_?key|access_?token|auth_?token|client_?secret|private_?key)\b["']?\s*(:|=|:=|=>)\s*["'][^"'\s]{6,}["']"#) },
+                r#"(?i)\b[a-z_]*(password|passwd|pwd|secret|api_?key|access_?token|auth_?token|client_?secret|private_?key)\b["']?\s*(:|=|:=|=>)\s*["'](?P<v>[^"'\s]{6,})["']"#) },
             RuleDef { secret: true, unless: Some(r"(?i)(\$\{|\{\{|<[a-z_-]+>|example|user:pass@|:password@|localhost)"), ..rule("url-credentials", "medium", "Credentials in a URL", "CWE-798", Scope::Any,
-                r#"\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:[^/\s:@'"]+@[^\s'"]+"#) },
+                r#"\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:(?P<v>[^/\s:@'"]+)@[^\s'"]+"#) },
             // --- Injections
             RuleDef { also: Some(r#"(format!\s*\(|\bformat\s*\(|\.format\s*\(|String\.format|sprintf|\bf["']|["']\s*\+|\+\s*["']|["']\s*%\s*[\w(]|\$\{|\{\}|#\{)"#), ..rule("sql-injection", "high", "SQL query built from strings (use bound parameters)", "CWE-89", Scope::Code,
                 r#"(?i)["'`][^"'`]*\b(select\s[^"'`]*\bfrom|insert\s+into|update\s+\w+\s+set|delete\s+from)\b"#) },
@@ -110,7 +110,7 @@ fn rules() -> &'static [RuleDef] {
             RuleDef { unless: Some(r"(SafeLoader|safe_load|CSafeLoader)"), ..rule("unsafe-deserialization", "high", "Unsafe deserialization", "CWE-502", Scope::Code,
                 r#"(\bpickle\.loads?\s*\(|\bcPickle\.loads?\s*\(|\bmarshal\.loads?\s*\(|\byaml\.(unsafe_)?load\s*\(|\bObjectInputStream\b|\bunserialize\s*\(|\bBinaryFormatter\b|\bshelve\.open\s*\()"#) },
             rule("tls-disabled", "high", "TLS certificate verification disabled", "CWE-295", Scope::Any,
-                r#"(?i)(\bverify\s*=\s*False|danger_accept_invalid_(certs|hostnames)\s*\(\s*true|InsecureSkipVerify\s*:\s*true|rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0|CURLOPT_SSL_VERIFY(PEER|HOST)\s*,\s*(0|false)|SSL_VERIFY_NONE|check_hostname\s*=\s*False|curl\s.*\s(-k|--insecure)\b|wget\s.*--no-check-certificate)"#),
+                r#"(?i)(\bverify\s*=\s*False|danger_accept_invalid_(certs|hostnames)\s*\(\s*true|InsecureSkipVerify\s*:\s*true|rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0|CURLOPT_SSL_VERIFY(PEER|HOST)\s*,\s*(0|false)|SSL_VERIFY_NONE|check_hostname\s*=\s*False|curl\s(.*\s)?(-k|--insecure)\b|wget\s.*--no-check-certificate)"#),
             RuleDef { unless: Some(r"(?i)(usedforsecurity\s*=\s*False|checksum|etag|cache|git|fingerprint)"), ..rule("weak-hash", "low", "Weak hash algorithm (MD5 / SHA-1)", "CWE-328", Scope::Code,
                 r#"(?i)(\bhashlib\.(md5|sha1)\b|\b(Md5|Sha1)::new\b|\bmd5::compute\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|createHash\(\s*["'](md5|sha1)["']|\bMD5\.Create\(|\bSHA1\.Create\()"#) },
             rule("weak-cipher", "medium", "Weak cipher or mode (DES, RC4, ECB)", "CWE-327", Scope::Code,
@@ -169,7 +169,7 @@ pub struct Finding {
     pub line: usize,
     /// Ligne concernée (secret masqué).
     pub snippet: String,
-    /// Ligne complète au secret masqué (règles de secrets).
+    /// Ligne complète aux secrets masqués, si elle en contient.
     pub masked_line: Option<String>,
     pub notes: Vec<Note>,
     /// Lignes autour du constat (rempli par `git_diff`).
@@ -205,19 +205,63 @@ fn is_comment(line: &str) -> bool {
         && !t.starts_with("#include") && !t.starts_with("#define")
 }
 
-/// Masque une valeur secrète (garde 4 caractères) ; pour `nom = "valeur"`,
-/// seule la valeur entre guillemets est masquée.
-fn mask(line: &str, start: usize, end: usize) -> String {
-    let found = &line[start..end];
-    let (start, end) = match found.find(['"', '\'']) {
-        Some(q) => {
-            let close = found[q + 1..].find(['"', '\'']).map_or(found.len(), |c| q + 1 + c);
-            (start + q + 1, start + close)
+/// Motifs de valeurs secrètes masquées sans constituer une règle : elles
+/// peuvent figurer sur une ligne signalée par une autre règle (`curl -k -u
+/// admin:motdepasse`). Le groupe `v`, s'il existe, délimite la valeur.
+const REDACT_ONLY: &[&str] = &[
+    // curl / wget : -u utilisateur:mot de passe, --password=…
+    r#"(?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=)["']?[^\s:"']+:(?P<v>[^\s"']+)"#,
+    r#"(?i)--(?:http-|ftp-)?password(?:\s+|=)["']?(?P<v>[^\s"']+)"#,
+    // En-tête d'authentification.
+    r#"(?i)\b(?:bearer|basic|token)\s+(?P<v>[A-Za-z0-9._~+/=-]{8,})"#,
+    // Affectation (guillemets facultatifs) : PASSWORD=valeur, "token": "valeur".
+    r#"(?i)\b[a-z_]*(?:password|passwd|pwd|secret|token|api_?key|private_?key)\b["']?\s*(?::|=|:=|=>)\s*["']?(?P<v>[^\s"'(),;$]{4,})(?![\w.(])"#,
+];
+
+/// Motifs de masquage : ceux des règles de secrets puis `REDACT_ONLY`.
+fn redactors() -> &'static [Regex] {
+    static R: OnceLock<Vec<Regex>> = OnceLock::new();
+    R.get_or_init(|| {
+        let re = |p: &str| Regex::new(p).unwrap_or_else(|e| panic!("motif de masquage invalide {p}: {e}"));
+        rules().iter().filter(|d| d.secret).map(|d| re(d.pattern)).chain(REDACT_ONLY.iter().map(|p| re(p))).collect()
+    })
+}
+
+/// Masque toutes les valeurs secrètes d'une ligne, quelle que soit la règle
+/// qui l'a signalée : la valeur (groupe `v`) ou, à défaut, toute la
+/// correspondance. Seuls quelques caractères de tête sont gardés (au plus 4,
+/// et un tiers de la valeur).
+pub fn redact(line: &str) -> String {
+    let mut ranges: Vec<(usize, usize)> = vec![];
+    for re in redactors() {
+        for caps in re.captures_iter(line).flatten() {
+            if let Some(m) = caps.name("v").or_else(|| caps.get(0)) {
+                if m.start() < m.end() {
+                    ranges.push((m.start(), m.end()));
+                }
+            }
         }
-        None => (start, end),
-    };
-    let keep: String = line[start..end].chars().take(4).collect();
-    format!("{}{keep}…[masked]{}", &line[..start], &line[end..])
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = vec![];
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut pos = 0;
+    for (s, e) in merged {
+        let value = &line[s..e];
+        let keep = (value.chars().count() / 3).min(4);
+        out.push_str(&line[pos..s]);
+        out.extend(value.chars().take(keep));
+        out.push_str("…[masked]");
+        pos = e;
+    }
+    out.push_str(&line[pos..]);
+    out
 }
 
 /// Trace d'un texte (empreinte stable pour l'ancre).
@@ -253,14 +297,15 @@ pub fn scan(files: &[AddedLines]) -> (Vec<Finding>, usize) {
                 if !applies {
                     continue;
                 }
-                let Ok(Some(m)) = c.pattern.find(text) else { continue };
-                if c.also.as_ref().is_some_and(|r| !r.is_match(text).unwrap_or(false))
+                if !c.pattern.is_match(text).unwrap_or(false)
+                    || c.also.as_ref().is_some_and(|r| !r.is_match(text).unwrap_or(false))
                     || c.unless.as_ref().is_some_and(|r| r.is_match(text).unwrap_or(false))
                 {
                     continue;
                 }
-                let masked_line = c.def.secret.then(|| mask(text, m.start(), m.end()));
-                let snippet = masked_line.as_deref().unwrap_or(text).trim().to_string();
+                let masked = redact(text);
+                let snippet = masked.trim().to_string();
+                let masked_line = (masked != *text).then_some(masked);
                 let anchor = format!("sast:{}:{}:{}", c.def.id, f.path, short_hash(text));
                 if !seen.insert(anchor.clone()) {
                     continue;
@@ -355,5 +400,57 @@ mod tests {
             ignored: false,
         }];
         assert_eq!(scan(&files).0[0].snippet, r#"DB_PASSWORD = "hunt…[masked]""#);
+    }
+
+    fn findings(path: &str, line: &str) -> Vec<Finding> {
+        scan(&[AddedLines { path: path.into(), file_index: 0, lines: vec![(1, line.into())], ignored: false }]).0
+    }
+
+    /// Aucun des secrets n'apparaît dans `snippet`, `context` ni `masked_line`.
+    fn assert_masked(path: &str, line: &str, secrets: &[&str], rule: &str) -> Vec<Finding> {
+        let found = findings(path, line);
+        assert!(found.iter().any(|f| f.rule == rule), "{rule} attendu pour {line}");
+        for f in &found {
+            for s in secrets {
+                assert!(!f.snippet.contains(s), "{s} en clair dans {}", f.snippet);
+                assert!(!f.context.contains(s), "{s} en clair dans {}", f.context);
+                assert!(f.masked_line.as_deref().is_some_and(|m| !m.contains(s)));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn quoted_keys_are_masked() {
+        let f = assert_masked("conf.json", r#"  "password": "hunter2hunter","#, &["hunter2hunter", "2hunter"], "hardcoded-secret");
+        assert_eq!(f[0].snippet, r#""password": "hunt…[masked]","#);
+        assert_masked("app.py", r#"cfg = {'api_key': 'Zk9pQ2xLm4Rt7', "db": 1}"#, &["Zk9pQ2xLm4Rt7", "2xLm4Rt7"], "hardcoded-secret");
+        assert_masked("conf.yaml", r#""client_secret": 'Sup3rS3cretValue'"#, &["Sup3rS3cretValue", "3cretValue"], "hardcoded-secret");
+        assert_masked("conf.yaml", r#"auth_token: "Tk_4815162342abc""#, &["Tk_4815162342abc", "5162342abc"], "hardcoded-secret");
+    }
+
+    #[test]
+    fn every_secret_on_a_line_is_masked() {
+        let aws = format!("AKIA{}", "QWERTYUIOPASDFGH");
+        let gh = format!("ghp_{}", "b".repeat(36));
+        let line = format!("KEY={aws} SECRET={gh}");
+        let f = assert_masked("deploy.env", &line, &[&aws, &gh, "QWERTYUIOP", "bbbbbbbb"], "aws-access-key");
+        assert!(f.iter().any(|f| f.rule == "api-token"));
+        let line = r#"login(password="hunter2hunter", token="Zk9pQ2xLm4Rt7")"#;
+        assert_masked("a.py", line, &["hunter2hunter", "Zk9pQ2xLm4Rt7"], "hardcoded-secret");
+    }
+
+    #[test]
+    fn secrets_masked_on_lines_flagged_by_other_rules() {
+        let f = assert_masked("deploy.sh", "curl -k -u admin:S3cr3tPass https://api.internal/x", &["S3cr3tPass", "cr3t"], "tls-disabled");
+        assert!(f[0].snippet.contains("admin:"));
+        assert_masked("deploy.sh", "DB_PASSWORD=hunter2hunter curl --insecure https://db.internal", &["hunter2hunter"], "tls-disabled");
+        assert_masked("run.py", r#"requests.get(url, headers={"Authorization": "Bearer abcDEF123456789xyz"}, verify=False)"#, &["abcDEF123456789xyz"], "tls-disabled");
+        let jwt = format!("eyJ{}.eyJ{}.{}", "a".repeat(12), "b".repeat(12), "c".repeat(12));
+        let f = assert_masked("run.py", &format!(r#"requests.get(url, cookies={{"s": "{jwt}"}}, verify=False)"#), &[&jwt, "bbbbbbbbbbbb"], "tls-disabled");
+        assert!(f.iter().any(|f| f.rule == "jwt"));
+        // Rien à masquer : pas de ligne masquée.
+        assert!(findings("run.py", "requests.get(url, verify=False)")[0].masked_line.is_none());
+        assert_eq!(redact(r#"password = os.getenv("DB_PASSWORD")"#), r#"password = os.getenv("DB_PASSWORD")"#);
     }
 }

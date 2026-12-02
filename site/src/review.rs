@@ -18,7 +18,6 @@ use axum::{
     response::{IntoResponse, Redirect},
     Form,
 };
-use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -49,16 +48,26 @@ pub async fn add_comment(
         return Ok(redirect_edit(id, f.filter, Some("A comment must be 1 to 20000 characters.")));
     }
     let conn = state.conn()?;
-    if crate::files::task_exists(&conn, id)? {
-        workflow::log(&conn, id, &Actor::Human(user), "comment", body)?;
+    let actor = Actor::Human(user);
+    let logged = crate::db::atomic(&conn, |conn| {
+        workflow::check_may_write(conn, &actor, id)?;
+        workflow::log(conn, id, &actor, "comment", body)?;
+        Ok(())
+    });
+    match logged {
+        Ok(()) | Err(WfError::NotFound) => Ok(redirect_edit(id, f.filter, None)),
+        Err(e) => wf_redirect(id, f.filter, e),
     }
-    Ok(redirect_edit(id, f.filter, None))
 }
 
 /// État courant d'une tâche (None si elle n'existe pas).
-fn status_of(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))
-        .optional()
+fn status_of(conn: &rusqlite::Connection, id: i64) -> Result<Option<String>, AppError> {
+    match workflow::task_status(conn, id) {
+        Ok(s) => Ok(Some(s)),
+        Err(WfError::NotFound) => Ok(None),
+        Err(WfError::Db(e)) => Err(e.into()),
+        Err(e) => Err(AppError::Internal(e.message())),
+    }
 }
 
 #[derive(Deserialize)]
@@ -294,7 +303,7 @@ pub async fn add_quality_note(
         return Ok(Redirect::to(&format!("/tasks/{id}/diff")).into_response());
     }
     let conn = state.conn()?;
-    if !crate::files::task_exists(&conn, id)? {
+    if status_of(&conn, id)?.is_none() {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     workflow::log_anchored(&conn, id, &Actor::Human(user), "comment", &format!("{context}\n\n{body}"), anchor)?;

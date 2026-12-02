@@ -273,10 +273,11 @@ pub fn op_comment(conn: &Connection, actor: &Actor, id: i64, c: &NewComment) -> 
     if !matches!(kind, "comment" | "report" | "deploy") {
         return Err(ApiError::invalid("Comment kind must be comment, report or deploy."));
     }
-    if !files::task_exists(conn, id)? {
-        return Err(ApiError::not_found("Task"));
-    }
-    workflow::log(conn, id, actor, kind, body)?;
+    crate::db::atomic(conn, |conn| {
+        workflow::check_may_write(conn, actor, id)?;
+        workflow::log(conn, id, actor, kind, body)?;
+        Ok::<_, WfError>(())
+    })?;
     Ok(())
 }
 
@@ -417,10 +418,6 @@ pub async fn upload_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<TaskDetail>)> {
-    let name = name.trim();
-    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\']) {
-        return Err(ApiError::invalid("Invalid file name."));
-    }
     if body.len() > MAX_FILE_SIZE {
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "File too large (10 MB maximum)."));
     }
@@ -429,13 +426,7 @@ pub async fn upload_file(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("application/octet-stream");
     let conn = state.conn()?;
-    if !files::task_exists(&conn, id)? {
-        return Err(ApiError::not_found("Task"));
-    }
-    crate::db::atomic(&conn, |conn| {
-        files::insert_file(conn, id, name, mime, &body)?;
-        workflow::log(conn, id, &actor, "comment", &format!("Attached file `{name}`"))
-    })?;
+    files::attach_file(&conn, &actor, id, &name, mime, &body)?;
     Ok((StatusCode::CREATED, Json(op_get_task(&conn, &actor, id)?)))
 }
 
@@ -666,5 +657,58 @@ mod tests {
         // Création : même règle.
         let c = CreateTask { title: "x".into(), project: Some("app".into()), branch: "master".into(), ..Default::default() };
         assert!(op_create_task(&conn, &a, &c).is_err());
+    }
+
+    fn log_count(conn: &Connection, id: i64) -> i64 {
+        conn.query_row("SELECT count(*) FROM task_log WHERE task_id = ?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn every_agent_write_is_refused_on_human_projects() {
+        let conn = setup();
+        conn.execute_batch(
+            "INSERT INTO projects (name, agent) VALUES ('chores', 'none');
+             UPDATE tasks SET project_id = 1 WHERE id = 1;",
+        )
+        .unwrap();
+        let a = agent("claude");
+        let comment = NewComment { body: "hi".into(), kind: None };
+        assert_eq!(op_comment(&conn, &a, 1, &comment).unwrap_err().status, StatusCode::FORBIDDEN);
+        let r = Release { note: Some("bye".into()), ..Default::default() };
+        assert_eq!(op_release(&conn, &a, 1, &r).unwrap_err().status, StatusCode::FORBIDDEN);
+        let e = files::attach_file(&conn, &a, 1, "a.txt", "text/plain", b"x").unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+        assert_eq!(log_count(&conn, 1), 0);
+        let n: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // Un humain, ou un agent sur un autre projet : permis.
+        op_comment(&conn, &human(), 1, &comment).unwrap();
+        op_comment(&conn, &a, 2, &comment).unwrap();
+        op_release(&conn, &a, 2, &r).unwrap();
+        // Tâche inconnue : 404.
+        assert_eq!(op_comment(&conn, &a, 99, &comment).unwrap_err().status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn attachments_check_the_name_and_are_logged() {
+        let conn = setup();
+        for actor in [human(), agent("claude")] {
+            let long = "a".repeat(files::MAX_FILE_NAME + 1);
+            for bad in ["", "  ", "a/b", "a\\b", long.as_str()] {
+                let e = files::attach_file(&conn, &actor, 1, bad, "", b"x").unwrap_err();
+                assert_eq!(e.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+            }
+            let big = vec![0u8; MAX_FILE_SIZE + 1];
+            assert!(files::attach_file(&conn, &actor, 1, "big", "", &big).is_err());
+            assert!(matches!(files::attach_file(&conn, &actor, 99, "a", "", b"x"), Err(WfError::NotFound)));
+        }
+        assert_eq!(log_count(&conn, 1), 0);
+        files::attach_file(&conn, &human(), 1, " r.txt ", "text/plain", b"x").unwrap();
+        let (author, agent, body): (String, String, String) = conn
+            .query_row("SELECT author, agent, body FROM task_log WHERE task_id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((author.as_str(), agent.as_str(), body.as_str()), ("olivier", "", "Attached file `r.txt`"));
     }
 }

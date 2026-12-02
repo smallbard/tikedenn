@@ -1,11 +1,13 @@
 //! Pièces jointes des tâches (BLOB en BDD, 10 Mo max).
 
+use crate::auth::CurrentUser;
 use crate::util::urlencode;
+use crate::workflow::{self, Actor, WfError, WfResult};
 use crate::web::{AppError, AppResult};
 use crate::AppState;
 use axum::{
     body::Body,
-    extract::{multipart::Multipart, Path, State},
+    extract::{multipart::Multipart, Extension, Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
@@ -14,21 +16,38 @@ use rusqlite::{Connection, OptionalExtension};
 /// Taille maximale d'une pièce jointe (10 Mo).
 pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
 
-/// La tâche existe-t-elle ?
-pub fn task_exists(conn: &Connection, task_id: i64) -> rusqlite::Result<bool> {
-    Ok(conn
-        .query_row("SELECT 1 FROM tasks WHERE id = ?1", [task_id], |_| Ok(()))
-        .optional()?
-        .is_some())
+/// Longueur maximale du nom d'une pièce jointe (octets).
+pub const MAX_FILE_NAME: usize = 255;
+
+/// Nom de pièce jointe acceptable (déjà rogné) : non vide, borné, sans
+/// séparateur de chemin.
+pub fn valid_file_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_FILE_NAME && !name.contains(['/', '\\'])
 }
 
-/// Enregistre une pièce jointe (taille vérifiée par l'appelant) ; renvoie son id.
-pub fn insert_file(conn: &Connection, task_id: i64, name: &str, mime: &str, data: &[u8]) -> rusqlite::Result<i64> {
-    conn.execute(
-        "INSERT INTO files (task_id, name, size, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![task_id, name, data.len() as i64, mime, data],
-    )?;
-    Ok(conn.last_insert_rowid())
+/// Joint un fichier à une tâche (UI et API) : nom et taille vérifiés, droit
+/// d'écriture de l'acteur (`workflow::check_may_write`), enregistrement et
+/// entrée du journal dans une transaction. Renvoie l'id du fichier.
+pub fn attach_file(conn: &Connection, actor: &Actor, task_id: i64, name: &str, mime: &str, data: &[u8]) -> WfResult<i64> {
+    let name = name.trim();
+    if !valid_file_name(name) {
+        return Err(WfError::Invalid(format!(
+            "Invalid file name (1 to {MAX_FILE_NAME} bytes, no / or \\)."
+        )));
+    }
+    if data.len() > MAX_FILE_SIZE {
+        return Err(WfError::Invalid("File too large (10 MB maximum).".into()));
+    }
+    crate::db::atomic(conn, |conn| {
+        workflow::check_may_write(conn, actor, task_id)?;
+        conn.execute(
+            "INSERT INTO files (task_id, name, size, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![task_id, name, data.len() as i64, mime, data],
+        )?;
+        let file_id = conn.last_insert_rowid();
+        workflow::log(conn, task_id, actor, "comment", &format!("Attached file `{name}`"))?;
+        Ok(file_id)
+    })
 }
 
 /// Téléverse un fichier joint sur une tâche (multipart), puis revient sur
@@ -37,11 +56,15 @@ pub fn insert_file(conn: &Connection, task_id: i64, name: &str, mime: &str, data
 /// corps (uploads lents).
 pub async fn upload_file(
     State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
     Path(task_id): Path<i64>,
     mut multipart: Multipart,
 ) -> AppResult {
-    if !task_exists(&*state.conn()?, task_id)? {
-        return Err(AppError::not_found("Task not found."));
+    let actor = Actor::Human(user);
+    match workflow::check_may_write(&*state.conn()?, &actor, task_id) {
+        Ok(()) => {}
+        Err(WfError::NotFound) => return Err(AppError::not_found("Task not found.")),
+        Err(e) => return crate::board::wf_redirect(task_id, 0, e),
     }
     // Erreur multipart (corps tronqué par la limite de taille, etc.) : ne pas
     // laisser passer comme un upload vide.
@@ -59,13 +82,9 @@ pub async fn upload_file(
         };
         let mime = field.content_type().unwrap_or("").to_string();
         let data = field.bytes().await.map_err(bad_upload)?;
-        if data.len() > MAX_FILE_SIZE {
-            return Err(AppError::Http(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "File too large (10 MB maximum).",
-            ));
+        if let Err(e) = attach_file(&*state.conn()?, &actor, task_id, &file_name, &mime, &data) {
+            return crate::board::wf_redirect(task_id, filter, e);
         }
-        insert_file(&*state.conn()?, task_id, &file_name, &mime, &data)?;
         // Un seul fichier par formulaire ; le champ `filter` le précède.
         return Ok(Redirect::to(&format!("/tasks/{task_id}/edit?project={filter}")).into_response());
     }

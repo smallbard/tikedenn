@@ -10,7 +10,7 @@ use crate::highlight;
 use crate::quality::{self, QualityReport};
 use crate::sast;
 use crate::board::{fetch_one_task, is_safe_branch, TaskRow};
-use crate::projects::{is_https_url, is_safe_repo_url};
+use crate::projects::{fetch_url, is_https_url, is_safe_repo_url};
 use crate::web::{render, AppResult};
 use crate::AppState;
 use askama::Template;
@@ -327,6 +327,9 @@ fn fetch_cache(
 ) -> Result<Repository, String> {
     // SSRF : l'hôte (après résolution DNS) ne doit pas être interne, même si
     // l'URL a été saisie avant ce contrôle ou si le DNS a changé depuis.
+    // git2 n'a que le transport https : URL ssh convertie (hébergeurs connus)
+    // ou refusée avec un message explicite.
+    let repo_url = &fetch_url(repo_url)?;
     crate::repo_guard::check_repo_host_blocking(repo_url)?;
     let repo = open_cache(&cache_root().join(format!("project-{project_id}")), repo_url)?;
     {
@@ -530,6 +533,9 @@ fn diff_params(task: &TaskRow) -> Result<DiffParams, (StatusCode, &'static str)>
     let repo_url = project.git_repo.trim().to_string();
     if !is_safe_repo_url(&repo_url) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "The project has no valid git repository."));
+    }
+    if let Err(msg) = fetch_url(&repo_url) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
     Ok(DiffParams {
         project_id: project.id,

@@ -84,6 +84,56 @@ pub fn is_safe_repo_url(url: &str) -> bool {
     }
 }
 
+/// Message affiché quand l'URL ssh d'un projet ne peut pas servir au fetch
+/// (diff, revue) : git2 est compilé sans ssh.
+pub const SSH_URL_UNSUPPORTED: &str = "The diff needs an https:// repository URL: ssh URLs are only \
+     converted automatically for known hosts (GitHub, GitLab, Bitbucket, Codeberg). \
+     Set the project's git repository to its https:// URL.";
+
+/// Hébergeurs dont l'URL ssh a un équivalent https connu
+/// (`git@hôte:chemin` ⇔ `https://hôte/chemin`), alias ssh compris.
+const KNOWN_SSH_HOSTS: &[(&str, &str)] = &[
+    ("github.com", "github.com"),
+    ("ssh.github.com", "github.com"),
+    ("gitlab.com", "gitlab.com"),
+    ("altssh.gitlab.com", "gitlab.com"),
+    ("bitbucket.org", "bitbucket.org"),
+    ("altssh.bitbucket.org", "bitbucket.org"),
+    ("codeberg.org", "codeberg.org"),
+];
+
+/// URL à utiliser pour le fetch (diff, revue) : git2 n'est compilé qu'avec
+/// le transport https, donc une URL ssh (`ssh://…` ou `git@hôte:chemin`)
+/// d'un hébergeur connu est convertie en https ; les autres URL ssh sont
+/// refusées avec un message explicite (`SSH_URL_UNSUPPORTED`).
+pub fn fetch_url(url: &str) -> Result<String, &'static str> {
+    let url = url.trim();
+    if is_http_url(url) {
+        return Ok(url.to_string());
+    }
+    let path = match url.find("://") {
+        Some(i) if url[..i].eq_ignore_ascii_case("ssh") => {
+            let rest = &url[i + 3..];
+            rest.find('/').map(|j| &rest[j + 1..])
+        }
+        Some(_) => None,
+        // Forme scp `[user@]hôte:chemin` (pas d'IPv6 : aucun hébergeur connu).
+        None if !url.contains('[') => url.split_once(':').map(|(_, p)| p),
+        None => None,
+    };
+    let host = crate::repo_guard::repo_host(url).map(|(h, _)| h);
+    let https_host = host.and_then(|h| KNOWN_SSH_HOSTS.iter().find(|(k, _)| *k == h).map(|(_, v)| *v));
+    let path = path.map(|p| p.trim_start_matches('/')).filter(|p| {
+        !p.is_empty()
+            && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+            && !p.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    });
+    match (https_host, path) {
+        (Some(h), Some(p)) => Ok(format!("https://{h}/{p}")),
+        _ => Err(SSH_URL_UNSUPPORTED),
+    }
+}
+
 /// URL http(s) (lien cliquable, fetch anonyme).
 pub fn is_http_url(url: &str) -> bool {
     let l = url.trim().to_ascii_lowercase();
@@ -369,6 +419,33 @@ mod tests {
         assert!(!is_http_url("git@github.com:a/b"));
         assert!(is_https_url(" HTTPS://x/y"));
         assert!(!is_https_url("http://x/y"));
+    }
+
+    #[test]
+    fn fetch_urls() {
+        let ok = |u: &str| fetch_url(u).unwrap();
+        assert_eq!(ok(" https://github.com/a/b.git "), "https://github.com/a/b.git");
+        assert_eq!(ok("http://x/y"), "http://x/y");
+        assert_eq!(ok("git@github.com:smallbard/tikedenn.git"), "https://github.com/smallbard/tikedenn.git");
+        assert_eq!(ok("ssh://git@github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(ok("ssh://git@ssh.github.com:443/a/b"), "https://github.com/a/b");
+        assert_eq!(ok("git@GitLab.com:group/sub/proj.git"), "https://gitlab.com/group/sub/proj.git");
+        assert_eq!(ok("SSH://git@codeberg.org/a/b"), "https://codeberg.org/a/b");
+        assert_eq!(ok("git@bitbucket.org:/a/b.git"), "https://bitbucket.org/a/b.git");
+        for bad in [
+            "git@git.example.com:a/b.git",
+            "ssh://git@host.tld:2222/x",
+            "git@github.com:",
+            "ssh://git@github.com",
+            "git@github.com:a/../b",
+            "git@github.com:a//b",
+            "git@github.com:a/b?x=1",
+            "git@github.com:a/b#c",
+            "git@[::1]:a/b",
+            "file:///etc",
+        ] {
+            assert_eq!(fetch_url(bad), Err(SSH_URL_UNSUPPORTED), "{bad}");
+        }
     }
 
     #[test]

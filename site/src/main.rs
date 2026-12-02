@@ -13,6 +13,7 @@ mod notify;
 mod order;
 mod projects;
 mod quality;
+mod repo_guard;
 mod review;
 mod sast;
 mod tokens;

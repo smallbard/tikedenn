@@ -96,7 +96,9 @@ and cannot move a task to or from a project reserved for humans
 
   ![Diff page: summary cards above the Complexity, Duplicated code, Security (SAST) and Diff tabs; a row expanded with its code and a review comment](docs/diff-quality.png)
 - **Shared projects**: git repository (+ personal token for a private https
-  repository), base branch (main/master by default), `publish` name and
+  repository — the token is only ever sent over https; repositories whose
+  host resolves to loopback, private or link-local addresses are refused,
+  when saved and again before each fetch), base branch (main/master by default), `publish` name and
   **agent**: the worker's default, Claude Code, pi, or *None* — a project
   reserved for humans (to-do list…), whose tasks no agent can take or move.
 - **Agents page** (`/settings/tokens`): API tokens per agent (read-only or

@@ -314,6 +314,7 @@ form.delete-task { margin-top: 1.2rem; }
 .diff-file { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 0.8rem; overflow: hidden; }
 .diff-file summary { padding: 0.5rem 0.8rem; background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer; }
 .diff-stats { float: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
+.diff-generated { font-size: 0.75rem; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 0.3rem; margin-left: 0.4rem; }
 .diff-add-n { color: #3fb950; }
 .diff-del-n { color: #f85149; }
 /* Lignes : fond vert / rouge discret et marque à gauche, le texte garde la

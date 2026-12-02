@@ -86,7 +86,7 @@ these transitions are reserved for humans (enforced by the server).
   The analysis is lexical (no parser): approximate, and SAST findings are to
   be confirmed by reading the code.
 
-  ![Diff page: summary cards above the Complexity, Duplicated code, Security (SAST) and Diff tabs; a row expanded with its code and a review comment](docs/quality.png)
+  ![Diff page: summary cards above the Complexity, Duplicated code, Security (SAST) and Diff tabs; a row expanded with its code and a review comment](docs/diff-quality.png)
 - **Shared projects**: git repository (+ personal token for a private https
   repository), base branch (main/master by default), `publish` name and
   **agent**: the worker's default, Claude Code, pi, or *None* — a project

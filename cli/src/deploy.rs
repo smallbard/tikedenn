@@ -10,7 +10,7 @@
 
 use crate::git::{self, base_branch, git, git_ok, remote_branch_exists};
 use crate::redact;
-use crate::render::task_markdown;
+use crate::render::prompt_markdown;
 use crate::worker::{agent_log_hint, log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -224,7 +224,7 @@ If you cannot resolve the conflicts safely, run `git rebase --abort` and explain
 Put temporary files (test databases, logs) in `$TIKEDENN_TMP` and build directories in `$TIKEDENN_CACHE` (kept between
 sessions; `CARGO_TARGET_DIR` already points there), never in `/tmp`, and stop any server you start before you finish.
 End with a short report: the conflicting files, how you resolved each one, and the tests you ran."#,
-        card = task_markdown(task),
+        card = prompt_markdown(task),
         detail = c.detail.trim(),
     )
 }

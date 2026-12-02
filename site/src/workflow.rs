@@ -176,6 +176,51 @@ pub fn check_agent_may_edit(conn: &Connection, actor: &Actor, id: i64, new_proje
     Ok(())
 }
 
+/// Ce qu'implique la modification par un agent du titre, de la description
+/// ou des critères d'acceptation d'une tâche (le contenu transmis au prompt
+/// des agents) : en todo, la tâche repart en draft pour qu'un humain valide
+/// à nouveau la spécification (`true`) ; en progress, seul l'agent qui en
+/// détient la prise en charge peut la modifier ; en review, la prochaine
+/// étape (approbation ou demande de modifications) est celle d'un humain.
+/// Sans effet pour un humain (tout humain peut valider une tâche).
+pub fn agent_spec_edit_needs_validation(conn: &Connection, actor: &Actor, id: i64) -> WfResult<bool> {
+    if !actor.is_agent() {
+        return Ok(false);
+    }
+    let st = task_state(conn, id)?;
+    match st.status.as_str() {
+        "todo" => Ok(true),
+        "progress" if st.claimed_by != actor.claimer() => Err(WfError::Forbidden(
+            "An agent can only change the specification of a task in progress if it holds its claim.".into(),
+        )),
+        _ => Ok(false),
+    }
+}
+
+/// Renvoie en draft une tâche todo dont un agent vient de modifier la
+/// spécification : elle n'est reprise qu'après une nouvelle validation
+/// humaine (draft → todo).
+pub fn back_to_draft(conn: &Connection, actor: &Actor, id: i64) -> WfResult {
+    let changed = conn.execute(
+        "UPDATE tasks SET status = 'draft', claimed_by = '', claimed_until = NULL, approved_sha = '',
+                updated_at = datetime('now')
+         WHERE id = ?1 AND status = 'todo'",
+        [id],
+    )?;
+    if changed == 0 {
+        return Err(WfError::Conflict("The task changed meanwhile; retry.".into()));
+    }
+    log(conn, id, actor, "move", "todo → draft")?;
+    log(
+        conn,
+        id,
+        actor,
+        "comment",
+        "Specification changed by an agent: back to draft until a human validates it again (draft → todo).",
+    )?;
+    Ok(())
+}
+
 fn blocked_message(ids: &[i64]) -> String {
     let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
     format!("The task is blocked by {} (not done yet).", list.join(", "))

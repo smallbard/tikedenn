@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Une ligne d'un diff unifié.
 pub struct DiffLine {
-    /// "add" | "del" | "ctx" | "hdr".
+    /// "add" | "del" | "ctx" | "hdr" (en-tête `@@ … @@` d'un hunk) | "eof"
+    /// (marqueur « \\ No newline at end of file »).
     pub kind: &'static str,
     /// Contenu HTML de la ligne, échappé et coloré si possible.
     pub html: String,
@@ -132,9 +133,13 @@ fn patch_lines(
     let mut added = vec![];
     let mut deleted = 0;
     for h in 0..patch.num_hunks() {
-        let (_hunk, num_lines) = patch
+        let (hunk, num_lines) = patch
             .hunk(h)
             .map_err(|e| format!("Could not read a diff hunk: {e}"))?;
+        if render {
+            let header = String::from_utf8_lossy(hunk.header());
+            lines.push(DiffLine { kind: "hdr", html: highlight::escape(header.trim_end()), new_no: None });
+        }
         for l in 0..num_lines {
             let line = patch
                 .line_in_hunk(h, l)
@@ -151,19 +156,24 @@ fn patch_lines(
                     deleted += 1;
                     "del"
                 }
-                ' ' | '=' | '>' | '<' => "ctx",
-                _ => "hdr",
+                ' ' => "ctx",
+                // Fin de fichier sans saut de ligne (des deux côtés, ajouté
+                // ou retiré) : libgit2 donne « \n\\ No newline…\n ».
+                '=' | '>' | '<' => "eof",
+                _ => continue,
             };
             if !render {
                 continue;
             }
             let pick = |v: &Vec<String>, n: Option<u32>| n.and_then(|n| v.get(n as usize - 1)).cloned();
+            let text = String::from_utf8_lossy(line.content());
             let html = match kind {
                 "del" => pick(&colored.old, line.old_lineno()),
-                "hdr" => None,
+                // Sans le « \n » de tête : pas de ligne vide en trop.
+                "eof" => Some(highlight::escape(text.trim())),
                 _ => pick(&colored.new, line.new_lineno()),
             }
-            .unwrap_or_else(|| highlight::escape(String::from_utf8_lossy(line.content()).trim_end()));
+            .unwrap_or_else(|| highlight::escape(text.trim_end()));
             let new_no = if kind == "add" || kind == "ctx" { line.new_lineno() } else { None };
             lines.push(DiffLine { kind, html, new_no });
         }
@@ -909,6 +919,25 @@ mod tests {
             assert_eq!(added2, added);
             assert_eq!(deleted2, 1);
             assert!(patch.size(true, true, false) > 0);
+        });
+    }
+
+    #[test]
+    fn patch_lines_hunk_headers_and_eof_markers() {
+        let old: String = (1..=30).map(|i| format!("  l{i}\n")).collect();
+        let new = old.replace("  l2\n", "  L2\n").replace("  l28\n", "  L28\n") + "  end";
+        with_patch(&old, &new, |patch| {
+            let (lines, _, _) = patch_lines(patch, &Colored::default(), true).unwrap();
+            let hdrs: Vec<_> = lines.iter().filter(|l| l.kind == "hdr").collect();
+            assert_eq!(hdrs.len(), 2);
+            assert_eq!(lines[0].kind, "hdr");
+            assert!(hdrs.iter().all(|l| l.html.starts_with("@@ -") && l.html.contains(" @@") && l.new_no.is_none()));
+            let eof: Vec<_> = lines.iter().filter(|l| l.kind == "eof").collect();
+            assert_eq!(eof.len(), 1);
+            assert_eq!(eof[0].html, "\\ No newline at end of file");
+            assert!(eof[0].new_no.is_none());
+            // L'indentation des lignes de contexte est conservée.
+            assert!(lines.iter().any(|l| l.kind == "ctx" && l.html == "  l1"));
         });
     }
 

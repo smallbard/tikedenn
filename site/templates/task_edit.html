@@ -31,6 +31,14 @@
 
 <form method="post" action="/tasks/{{ task.id }}" class="new-task">
   <input type="hidden" name="filter" value="{{ filter }}">
+  {# Valeurs à l'ouverture : seuls les champs modifiés ici sont enregistrés. #}
+  <input type="hidden" name="orig_title" value="{{ task.title }}">
+  <input type="hidden" name="orig_description" value="{{ task.description }}">
+  <input type="hidden" name="orig_acceptance" value="{{ task.acceptance }}">
+  <input type="hidden" name="orig_project" value="{{ task.project_id_or_zero() }}">
+  <input type="hidden" name="orig_priority" value="{{ task.priority }}">
+  <input type="hidden" name="orig_branch" value="{{ task.branch }}">
+  <input type="hidden" name="orig_depends_on" value="{{ task.depends_on_text() }}">
   <label>Title
     <input name="title" value="{{ task.title }}" required maxlength="200" autofocus>
   </label>

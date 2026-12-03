@@ -24,6 +24,9 @@ mod util;
 mod web;
 mod workflow;
 
+#[cfg(test)]
+mod http_tests;
+
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     middleware::{self, Next},
@@ -45,6 +48,8 @@ pub struct AppState {
     pub db: Pool,
     pub key: Key,
     pub login_limiter: std::sync::Arc<login_limit::LoginLimiter>,
+    /// Limite de débit des tokens d'API (`/api/v1`, `/mcp`).
+    pub rate_limiter: std::sync::Arc<tokens::RateLimiter>,
 }
 
 impl AppState {
@@ -99,35 +104,9 @@ async fn require_auth(
     (jar, Redirect::to(&dest)).into_response()
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let app_db = env_or("APP_DB", root.join("app.sqlite"));
-    let git_cache = git_diff::init_cache_root(&app_db)
-        .map_err(|e| anyhow::anyhow!("git cache directory (GIT_CACHE_DIR): {e}"))?;
-    eprintln!("[tikedenn] git cache: {}", git_cache.display());
-    let static_dir = env_or("STATIC_DIR", root.join("static"));
-    let key = load_key(&env_or("SECRET_KEY_FILE", root.join("secret.key")))?;
-
-    // Les PRAGMA foreign_keys / busy_timeout valent par connexion : on les
-    // applique à chaque connexion ouverte par le pool (sinon pas de cascade).
-    let manager = SqliteConnectionManager::file(&app_db).with_init(|c| {
-        c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-    });
-    let pool = r2d2::Pool::builder().max_size(8).build(manager)?;
-    {
-        let conn = pool.get()?;
-        db::init_app_schema(&conn)?;
-        seed_default_admin(&conn)?;
-        auth::warn_invalid_usernames(&conn)?;
-    }
-
-    let state = AppState {
-        db: pool,
-        key,
-        login_limiter: Default::default(),
-    };
-
+/// Routeur complet de l'application (aussi utilisé par les tests http, sur
+/// une base en mémoire : voir `http_tests`).
+pub fn app(state: AppState, static_dir: &Path) -> Router {
     // REGISTRATION=0 désactive l'auto-inscription (routes /register) ;
     // activée par défaut (utile pour le dev local).
     let mut public = Router::new()
@@ -216,12 +195,45 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/{*rest}", any(api::not_found))
         .layer(DefaultBodyLimit::max(11 * 1024 * 1024));
 
-    let router = Router::new()
+    Router::new()
         .route("/", get(index))
         .merge(public)
         .merge(protected)
         .merge(agents)
-        .with_state(state);
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let app_db = env_or("APP_DB", root.join("app.sqlite"));
+    let git_cache = git_diff::init_cache_root(&app_db)
+        .map_err(|e| anyhow::anyhow!("git cache directory (GIT_CACHE_DIR): {e}"))?;
+    eprintln!("[tikedenn] git cache: {}", git_cache.display());
+    let static_dir = env_or("STATIC_DIR", root.join("static"));
+    let key = load_key(&env_or("SECRET_KEY_FILE", root.join("secret.key")))?;
+
+    // Les PRAGMA foreign_keys / busy_timeout valent par connexion : on les
+    // applique à chaque connexion ouverte par le pool (sinon pas de cascade).
+    let manager = SqliteConnectionManager::file(&app_db).with_init(|c| {
+        c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+    });
+    let pool = r2d2::Pool::builder().max_size(8).build(manager)?;
+    {
+        let conn = pool.get()?;
+        db::init_app_schema(&conn)?;
+        seed_default_admin(&conn)?;
+        auth::warn_invalid_usernames(&conn)?;
+    }
+
+    let state = AppState {
+        db: pool,
+        key,
+        login_limiter: Default::default(),
+        rate_limiter: Default::default(),
+    };
+
+    let router = app(state, &static_dir);
 
     let addr = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3003".into());
     println!("Tikedenn on http://{addr}");

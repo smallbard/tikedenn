@@ -239,7 +239,7 @@ mod tests {
         let session = auth::create_session(&conn, 1).unwrap();
         drop(conn);
         let key = Key::from(&[7u8; 64]);
-        let state = AppState { db: pool, key: key.clone(), login_limiter: Default::default() };
+        let state = AppState { db: pool, key: key.clone(), login_limiter: Default::default(), rate_limiter: Default::default() };
         // Valeur signée du cookie de session, telle que la pose le serveur.
         let jar = SignedCookieJar::new(key.clone()).add(Cookie::new("sid", session.clone()));
         let resp = (jar, ()).into_response();

@@ -632,36 +632,69 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
     // pas besoin.
     let (repo, base, base_oid, head_oid) = fetch_and_resolve(params, progress)?;
     progress.set(Stage::Diffing, 0.0);
-    let head = head_oid.to_string();
+    let (base_tree, head_tree) = read_trees(&repo, base_oid, head_oid)?;
+    let diff = repo
+        .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), None)
+        .map_err(|e| format!("Could not compute the diff: {e}"))?;
+
+    let mut acc = DiffCollector::new();
+    let total = diff.deltas().len().max(1);
+    for (idx, delta) in diff.deltas().enumerate() {
+        progress.check()?;
+        progress.set(Stage::Diffing, idx as f32 / total as f32);
+        acc.add_file(&repo, &diff, idx, &delta)?;
+    }
+    progress.check()?;
+    let quality = acc.analyze(&repo, &head_tree, progress)?;
+    progress.set(Stage::Done, 1.0);
+    Ok(BranchDiff { base, head: head_oid.to_string(), files: acc.files, quality })
+}
+
+/// Arbres du point de divergence et du commit de la branche.
+fn read_trees(repo: &Repository, base_oid: Oid, head_oid: Oid) -> Result<(git2::Tree<'_>, git2::Tree<'_>), DiffError> {
     let head_commit = repo.find_commit(head_oid).map_err(|e| format!("Could not read the branch commit: {e}"))?;
     let base_commit = repo.find_commit(base_oid).map_err(|e| format!("Could not read the merge base: {e}"))?;
-
     let base_tree = base_commit
         .tree()
         .map_err(|e| format!("Could not read the base tree: {e}"))?;
     let head_tree = head_commit
         .tree()
         .map_err(|e| format!("Could not read the branch tree: {e}"))?;
-    let diff = repo
-        .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), None)
-        .map_err(|e| format!("Could not compute the diff: {e}"))?;
+    Ok((base_tree, head_tree))
+}
 
-    let mut files = vec![];
-    // Volume total colorié, pour garder un affichage rapide sur un gros diff.
-    let mut budget = HIGHLIGHT_BUDGET;
-    // Volume restant pour les patchs affichés.
-    let mut display_left = DIFF_TOTAL_MAX_BYTES;
-    let mut changed: Vec<quality::Changed> = vec![];
-    let mut sast_input: Vec<sast::AddedLines> = vec![];
-    // Fichiers trop gros pour être analysés (signalés dans la carte SAST).
-    let mut too_large_files: Vec<sast::SkippedItem> = vec![];
-    // Nouvelle version et lignes ajoutées des fichiers modifiés : extraits de
-    // code des lignes dépliées des onglets de qualité.
-    let mut sources: HashMap<String, (String, HashSet<usize>)> = HashMap::new();
-    let total = diff.deltas().len().max(1);
-    for (idx, delta) in diff.deltas().enumerate() {
-        progress.check()?;
-        progress.set(Stage::Diffing, idx as f32 / total as f32);
+/// Accumule, fichier par fichier, le rendu du diff et les entrées des
+/// analyses de qualité et SAST.
+struct DiffCollector {
+    files: Vec<DiffFile>,
+    /// Volume total colorié, pour garder un affichage rapide sur un gros diff.
+    budget: usize,
+    /// Volume restant pour les patchs affichés.
+    display_left: usize,
+    changed: Vec<quality::Changed>,
+    sast_input: Vec<sast::AddedLines>,
+    /// Fichiers trop gros pour être analysés (signalés dans la carte SAST).
+    too_large_files: Vec<sast::SkippedItem>,
+    /// Nouvelle version et lignes ajoutées des fichiers modifiés : extraits de
+    /// code des lignes dépliées des onglets de qualité.
+    sources: HashMap<String, (String, HashSet<usize>)>,
+}
+
+impl DiffCollector {
+    fn new() -> Self {
+        DiffCollector {
+            files: vec![],
+            budget: HIGHLIGHT_BUDGET,
+            display_left: DIFF_TOTAL_MAX_BYTES,
+            changed: vec![],
+            sast_input: vec![],
+            too_large_files: vec![],
+            sources: HashMap::new(),
+        }
+    }
+
+    /// Rend le fichier `idx` du diff et enregistre ses lignes ajoutées.
+    fn add_file(&mut self, repo: &Repository, diff: &git2::Diff, idx: usize, delta: &git2::DiffDelta) -> Result<(), DiffError> {
         let path = delta
             .new_file()
             .path()
@@ -670,79 +703,95 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
             .unwrap_or_else(|| "?".to_string());
         let generated = sast::generated_file(&path);
         // Binaire, ou patch texte indisponible : on n'affiche pas le contenu.
-        let patch = match Patch::from_diff(&diff, idx) {
+        let patch = match Patch::from_diff(diff, idx) {
             Ok(Some(p)) if !delta.flags().contains(DiffFlags::BINARY) => p,
             _ => {
-                files.push(DiffFile {
-                    path,
-                    added: 0,
-                    deleted: 0,
-                    binary: true,
-                    generated,
-                    too_large: None,
-                    lines: vec![],
-                });
-                continue;
+                let file = DiffFile { path, added: 0, deleted: 0, binary: true, generated, too_large: None, lines: vec![] };
+                self.files.push(file);
+                return Ok(());
             }
         };
-        let size = patch.size(true, true, false);
-        let too_large = display_limit(size, display_left);
-        let (lines, added, deleted) = if too_large.is_none() {
-            display_left -= size;
-            let colored = colorize(&repo, &patch, &path, &delta, &mut budget);
-            patch_lines(&patch, &colored, true)?
-        } else if size <= DIFF_ANALYZED_MAX_BYTES {
-            // Non affiché, mais ses lignes ajoutées restent analysées.
-            patch_lines(&patch, &Colored::default(), false)?
-        } else {
-            let (_, adds, dels) = patch.line_stats().map_err(|e| format!("Could not count the diff lines: {e}"))?;
-            if adds > 0 {
-                too_large_files.push(sast::SkippedItem { path: path.clone(), file_index: files.len(), line: 0 });
-            }
-            files.push(DiffFile { path, added: adds, deleted: dels, binary: false, generated, too_large, lines: vec![] });
-            continue;
+        let Some(((lines, added, deleted), too_large)) = self.render_patch(repo, &patch, &path, delta, generated)? else {
+            return Ok(());
         };
-        if quality::lang_of(&path).is_some() && !added.is_empty() {
-            changed.push(quality::Changed {
-                path: path.clone(),
-                file_index: files.len(),
-                old_text: blob_text(&repo, delta.old_file().id()),
-                new_text: blob_text(&repo, delta.new_file().id()),
-                added: added.iter().map(|(n, _)| *n).collect(),
-            });
-        }
         let added_count = added.len();
         if !added.is_empty() {
-            let text = blob_text(&repo, delta.new_file().id());
-            let ignored = text.as_deref().is_some_and(sast::file_ignored);
-            if let Some(text) = text {
-                sources.insert(path.clone(), (text, added.iter().map(|(n, _)| *n).collect()));
-            }
-            sast_input.push(sast::AddedLines { path: path.clone(), file_index: files.len(), lines: added, ignored });
+            self.record_added(repo, &path, delta, added);
         }
-        files.push(DiffFile {
-            path,
-            added: added_count,
-            deleted,
-            binary: false,
-            generated,
-            too_large,
-            lines,
-        });
+        self.files.push(DiffFile { path, added: added_count, deleted, binary: false, generated, too_large, lines });
+        Ok(())
     }
-    progress.check()?;
-    progress.set(Stage::Quality, 0.0);
-    let (others, truncated) = quality_corpus(&repo, &head_tree, &changed);
-    let mut quality = quality::analyze(&changed, &others, truncated);
-    progress.check()?;
-    progress.set(Stage::Security, 0.0);
-    (quality.findings, quality.findings_total, quality.sast_skipped) = sast::scan(&sast_input);
-    for item in too_large_files {
-        quality.sast_skipped.add(sast::REASON_TOO_LARGE, true, item);
+
+    /// Lignes d'un patch texte (voir [`patch_lines`]) et raison pour laquelle
+    /// il n'est pas affiché. `None` si le patch est trop gros même pour être
+    /// analysé : le fichier est alors déjà ajouté, sans contenu.
+    fn render_patch(
+        &mut self,
+        repo: &Repository,
+        patch: &Patch,
+        path: &str,
+        delta: &git2::DiffDelta,
+        generated: bool,
+    ) -> Result<Option<(PatchLines, Option<String>)>, DiffError> {
+        let size = patch.size(true, true, false);
+        let too_large = display_limit(size, self.display_left);
+        let lines = if too_large.is_none() {
+            self.display_left -= size;
+            let colored = colorize(repo, patch, path, delta, &mut self.budget);
+            patch_lines(patch, &colored, true)?
+        } else if size <= DIFF_ANALYZED_MAX_BYTES {
+            // Non affiché, mais ses lignes ajoutées restent analysées.
+            patch_lines(patch, &Colored::default(), false)?
+        } else {
+            let (_, adds, dels) = patch.line_stats().map_err(|e| format!("Could not count the diff lines: {e}"))?;
+            let file_index = self.files.len();
+            if adds > 0 {
+                self.too_large_files.push(sast::SkippedItem { path: path.to_string(), file_index, line: 0 });
+            }
+            let path = path.to_string();
+            self.files.push(DiffFile { path, added: adds, deleted: dels, binary: false, generated, too_large, lines: vec![] });
+            return Ok(None);
+        };
+        Ok(Some((lines, too_large)))
     }
-    fill_excerpts(&mut quality, &sources, &others);
-    progress.set(Stage::Done, 1.0);
-    Ok(BranchDiff { base, head, files, quality })
+
+    /// Entrées qualité, SAST et extraits d'un fichier ayant des lignes
+    /// ajoutées. La nouvelle version n'est lue qu'une fois.
+    fn record_added(&mut self, repo: &Repository, path: &str, delta: &git2::DiffDelta, added: Vec<(usize, String)>) {
+        let file_index = self.files.len();
+        let added_nos: HashSet<usize> = added.iter().map(|(n, _)| *n).collect();
+        let new_text = blob_text(repo, delta.new_file().id());
+        if quality::lang_of(path).is_some() {
+            self.changed.push(quality::Changed {
+                path: path.to_string(),
+                file_index,
+                old_text: blob_text(repo, delta.old_file().id()),
+                new_text: new_text.clone(),
+                added: added_nos.clone(),
+            });
+        }
+        let ignored = new_text.as_deref().is_some_and(sast::file_ignored);
+        if let Some(text) = new_text {
+            self.sources.insert(path.to_string(), (text, added_nos));
+        }
+        self.sast_input.push(sast::AddedLines { path: path.to_string(), file_index, lines: added, ignored });
+    }
+
+    /// Analyses de qualité (complexité, doublons) puis SAST, et extraits de
+    /// code des lignes signalées.
+    fn analyze(&mut self, repo: &Repository, head_tree: &git2::Tree, progress: &Progress) -> Result<QualityReport, DiffError> {
+        progress.set(Stage::Quality, 0.0);
+        let (others, truncated) = quality_corpus(repo, head_tree, &self.changed);
+        let mut quality = quality::analyze(&self.changed, &others, truncated);
+        progress.check()?;
+        progress.set(Stage::Security, 0.0);
+        (quality.findings, quality.findings_total, quality.sast_skipped) = sast::scan(&self.sast_input);
+        for item in std::mem::take(&mut self.too_large_files) {
+            quality.sast_skipped.add(sast::REASON_TOO_LARGE, true, item);
+        }
+        fill_excerpts(&mut quality, &self.sources, &others);
+        Ok(quality)
+    }
 }
 
 /// Ce qu'il faut pour calculer le diff d'une tâche.

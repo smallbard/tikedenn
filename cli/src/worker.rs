@@ -192,7 +192,17 @@ Protocol:
    `tkd submit {id} -m "BLOCKED: <your question>"`.
 You may add progress notes with `tkd comment {id} -m "…"` and read the task again with `tkd show {id}`.
 
-Machine hygiene (other agents share this machine and its disk):
+{hygiene}"#,
+        hygiene = hygiene_rules(wt),
+        card = prompt_markdown(task),
+    )
+}
+
+/// Règles d'usage de la machine partagée, communes aux consignes des agents
+/// (travail sur une tâche, rebase au déploiement).
+pub(crate) fn hygiene_rules(wt: &Path) -> String {
+    format!(
+        r#"Machine hygiene (other agents share this machine and its disk):
 - Put every temporary file in `$TIKEDENN_TMP` ({tmp}, also exported as `TMPDIR`), never in `/tmp`:
   scratch files, test databases, logs, screenshots. It is ignored by git and emptied when your session ends.
 - Build outputs go in `$TIKEDENN_CACHE` ({cache}), kept from one session to the next: `CARGO_TARGET_DIR` already
@@ -200,12 +210,12 @@ Machine hygiene (other agents share this machine and its disk):
   worktree (other languages, wasm, e2e builds) under `$TIKEDENN_CACHE` too, never under `$TIKEDENN_TMP` or `/tmp`.
 - A `docker` container that writes into a mounted folder must run as you (`--user "$(id -u):$(id -g)"`): files
   it creates as root cannot be deleted afterwards.
-- Before `tkd submit` or `tkd release`, stop every server, watcher or container you started (including
-  `docker` containers). The worker kills the processes of this session that are still running when you exit.
+- Before you finish (and before any `tkd submit` or `tkd release`), stop every server, watcher or container you
+  started (including `docker` containers). The worker kills the processes of this session that are still running
+  when you exit.
 "#,
         tmp = taskenv::tmp_dir(wt).display(),
         cache = taskenv::cache_dir(wt).display(),
-        card = prompt_markdown(task),
     )
 }
 
@@ -375,6 +385,46 @@ pub(crate) fn run_agent(
     )?;
     println!("[#{id}] {agent} started in {} (log {})", wt.display(), log_path.display());
 
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]).current_dir(wt);
+    build_agent_env(ctx, id, wt, &mut command)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log.try_clone()?)
+        .spawn()
+        .with_context(|| format!("Could not start {}", cmd[0]))?;
+    // Sortie mise en forme au fil de l'eau (suivre avec `tkd logs <id> -f`).
+    let started = Instant::now();
+    let Some(stdout) = child.stdout.take() else {
+        stop_child(&mut child);
+        bail!("No agent output");
+    };
+    let (pumped_tx, pumped) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = pumped_tx.send(agent_log::pump(stdout, log, started));
+    });
+
+    let outcome = watch_agent(ctx, &mut child, id, status, baseline);
+    // Agent arrêté de lui-même alors que la tâche avait quitté son état :
+    // pas de filet de sécurité (passage en revue) sur un travail abandonné.
+    let outcome = match outcome {
+        Outcome::Exited(_) | Outcome::TimedOut => match task_left(ctx, id, status, baseline) {
+            Some(reason) => Outcome::Stopped(reason),
+            None => outcome,
+        },
+        other => other,
+    };
+    cleanup_session(ctx, id, wt);
+
+    // Fin du journal (un processus lancé par l'agent peut garder la sortie ouverte).
+    let limit = pumped.recv_timeout(Duration::from_secs(5)).ok().flatten();
+    Ok((outcome, log_path, limit))
+}
+
+/// Environnement de l'agent : dossier temporaire et cache de compilation du
+/// worktree, réglages de cargo.
+fn build_agent_env(ctx: &Ctx, id: i64, wt: &Path, command: &mut Command) -> Result<()> {
     // Fichiers temporaires dans le worktree plutôt que dans /tmp ; la
     // variable TIKEDENN_TMP marque aussi les processus de la session.
     let tmp = taskenv::prepare_tmp(wt).with_context(|| format!("Could not create {}", taskenv::tmp_dir(wt).display()))?;
@@ -384,10 +434,7 @@ pub(crate) fn run_agent(
         println!("[#{id}] emptied the build cache of {} ({} GB, over cache_max_gb).", wt.display(), size / 1_000_000_000);
     }
     let cache = taskenv::prepare_cache(wt).with_context(|| format!("Could not create {}", taskenv::cache_dir(wt).display()))?;
-    let mut command = Command::new(&cmd[0]);
     command
-        .args(&cmd[1..])
-        .current_dir(wt)
         .env("TIKEDENN_TASK", id.to_string())
         .env("TIKEDENN_TMP", &tmp)
         .env("TMPDIR", &tmp)
@@ -417,97 +464,87 @@ pub(crate) fn run_agent(
     if !ctx.cfg.worker.cargo_incremental && std::env::var_os("CARGO_INCREMENTAL").is_none() {
         command.env("CARGO_INCREMENTAL", "0");
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(log.try_clone()?)
-        .spawn()
-        .with_context(|| format!("Could not start {}", cmd[0]))?;
-    // Sortie mise en forme au fil de l'eau (suivre avec `tkd logs <id> -f`).
-    let started = Instant::now();
-    let Some(stdout) = child.stdout.take() else {
-        stop_child(&mut child);
-        bail!("No agent output");
-    };
-    let (pumped_tx, pumped) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let _ = pumped_tx.send(agent_log::pump(stdout, log, started));
-    });
+    Ok(())
+}
 
+/// Surveille l'agent jusqu'à sa fin : délai maximal, arrêt du worker, état
+/// de la tâche et renouvellement du bail.
+fn watch_agent(ctx: &Ctx, child: &mut std::process::Child, id: i64, status: &str, baseline: i64) -> Outcome {
     let timeout = Duration::from_secs(ctx.cfg.worker.agent_timeout_minutes * 60);
     let renew_every = Duration::from_secs(CLAIM_TTL_MINUTES as u64 * 60 / 3);
     let (start, mut last_renew, mut renewing) = (Instant::now(), Instant::now(), true);
     let mut last_check = Instant::now();
-    let outcome = loop {
+    loop {
         // Plus d'erreur une fois l'agent lancé : une erreur du worker
         // signifie « agent jamais lancé » (`run_task`).
         match child.try_wait() {
-            Ok(Some(status)) => break Outcome::Exited(status),
+            Ok(Some(status)) => return Outcome::Exited(status),
             Ok(None) => {}
             Err(e) => {
-                stop_child(&mut child);
-                break Outcome::Stopped(format!("the worker could not watch the agent ({e})"));
+                stop_child(child);
+                return Outcome::Stopped(format!("the worker could not watch the agent ({e})"));
             }
         }
         if ctx.stopping() {
-            stop_child(&mut child);
-            break Outcome::Stopped("the worker is shutting down".into());
+            stop_child(child);
+            return Outcome::Stopped("the worker is shutting down".into());
         }
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            break Outcome::TimedOut;
+            return Outcome::TimedOut;
         }
         // Vérification périodique, ou immédiate si la boucle du worker vient
         // de reprendre la tâche dans la file.
         if ctx.take_recheck(id) || last_check.elapsed() > STATUS_CHECK_EVERY {
             last_check = Instant::now();
             if let Some(reason) = task_left(ctx, id, status, baseline) {
-                stop_child(&mut child);
-                break Outcome::Stopped(reason);
+                stop_child(child);
+                return Outcome::Stopped(reason);
             }
         }
         if renewing && last_renew.elapsed() > renew_every {
             last_renew = Instant::now();
-            if let Err(e) = ctx.client.claim(id, Some(CLAIM_TTL_MINUTES), Some(status)) {
-                match status_of(&e) {
-                    Some(404) | Some(409) => {
-                        // Soumise par l'agent (passée en revue) : on arrête de
-                        // renouveler ; reprise par quelqu'un d'autre, remise en
-                        // todo / draft, supprimée : on arrête l'agent.
-                        renewing = false;
-                        let current = ctx.client.task(id);
-                        let stop = match &current {
-                            Ok(t) if t.summary.status == status && t.summary.claimed_by.as_deref() != Some(&ctx.claimer) => {
-                                Some(Outcome::Lost(e.to_string()))
-                            }
-                            Ok(t) => left_since(t, status, baseline).map(Outcome::Stopped),
-                            Err(e2) if status_of(e2) == Some(404) => Some(Outcome::Stopped("the task was deleted".into())),
-                            Err(_) => Some(Outcome::Lost(e.to_string())),
-                        };
-                        if let Some(outcome) = stop {
-                            stop_child(&mut child);
-                            break outcome;
-                        }
-                    }
-                    _ => eprintln!("[#{id}] could not renew the claim: {e}"),
-                }
+            let (keep_renewing, stop) = renew_or_detect_loss(ctx, id, status, baseline);
+            renewing = keep_renewing;
+            if let Some(outcome) = stop {
+                stop_child(child);
+                return outcome;
             }
         }
         thread::sleep(WATCH_TICK);
-    };
-    // Agent arrêté de lui-même alors que la tâche avait quitté son état :
-    // pas de filet de sécurité (passage en revue) sur un travail abandonné.
-    let outcome = match outcome {
-        Outcome::Exited(_) | Outcome::TimedOut => match task_left(ctx, id, status, baseline) {
-            Some(reason) => Outcome::Stopped(reason),
-            None => outcome,
-        },
-        other => other,
-    };
+    }
+}
 
-    // Processus laissés par l'agent (serveurs de test…) : arrêtés, puis
-    // dossier temporaire vidé.
+/// Renouvelle le bail de la tâche. Renvoie s'il faut continuer à le
+/// renouveler et, le cas échéant, la raison d'arrêter l'agent.
+fn renew_or_detect_loss(ctx: &Ctx, id: i64, status: &str, baseline: i64) -> (bool, Option<Outcome>) {
+    let Err(e) = ctx.client.claim(id, Some(CLAIM_TTL_MINUTES), Some(status)) else { return (true, None) };
+    match status_of(&e) {
+        Some(404) | Some(409) => {
+            // Soumise par l'agent (passée en revue) : on arrête de
+            // renouveler ; reprise par quelqu'un d'autre, remise en
+            // todo / draft, supprimée : on arrête l'agent.
+            let stop = match &ctx.client.task(id) {
+                Ok(t) if t.summary.status == status && t.summary.claimed_by.as_deref() != Some(&ctx.claimer) => {
+                    Some(Outcome::Lost(e.to_string()))
+                }
+                Ok(t) => left_since(t, status, baseline).map(Outcome::Stopped),
+                Err(e2) if status_of(e2) == Some(404) => Some(Outcome::Stopped("the task was deleted".into())),
+                Err(_) => Some(Outcome::Lost(e.to_string())),
+            };
+            (false, stop)
+        }
+        _ => {
+            eprintln!("[#{id}] could not renew the claim: {e}");
+            (true, None)
+        }
+    }
+}
+
+/// Fin de session de l'agent : processus laissés (serveurs de test…)
+/// arrêtés, dossier temporaire vidé, cache marqué comme utilisé.
+fn cleanup_session(ctx: &Ctx, id: i64, wt: &Path) {
     let leftovers = taskenv::stop_leftovers(wt);
     if !leftovers.is_empty() {
         let list = redact::redact(&taskenv::describe(&leftovers));
@@ -525,10 +562,6 @@ pub(crate) fn run_agent(
         let _ = ctx.client.comment(id, &format!("The worker could not empty the temporary folder: {hint}."), "comment");
     }
     taskenv::touch_cache(wt);
-
-    // Fin du journal (un processus lancé par l'agent peut garder la sortie ouverte).
-    let limit = pumped.recv_timeout(Duration::from_secs(5)).ok().flatten();
-    Ok((outcome, log_path, limit))
 }
 
 /// Étape où le traitement d'une tâche a échoué : la suite donnée sur le
@@ -572,13 +605,7 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     let _marker = RunningMarker::create(&ctx.cfg, id);
     git::fetch(&repo).map_err(RunError::setup)?;
     let base = base_branch(&repo, &project).map_err(RunError::setup)?;
-    let branch = if task.summary.branch.trim().is_empty() {
-        let b = task_branch_name(id, &task.summary.title);
-        ctx.client.set_branch(id, &b).map_err(RunError::setup)?;
-        b
-    } else {
-        task.summary.branch.trim().to_string()
-    };
+    let branch = task_branch(ctx, &task).map_err(RunError::setup)?;
     // Avant toute opération git : l'erreur renvoie la tâche en revue avec
     // l'explication (`spawn_task`).
     git::ensure_not_base(&branch, &base, &project).map_err(RunError::invalid)?;
@@ -588,40 +615,12 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
         println!("[#{id}] {note}");
         let _ = ctx.client.comment(id, note, "comment");
     }
-    // Agent d'une exécution précédente qui a survécu à son worker (tué hors
-    // systemd : `claude` est rattaché à init) : arrêté avant d'en lancer un
-    // second dans le même worktree.
-    let orphans = taskenv::stop_leftovers(&wt);
-    if !orphans.is_empty() {
-        let list = taskenv::describe(&orphans);
-        println!("[#{id}] stopped {} process(es) left running by a previous run:\n{list}", orphans.len());
-        let _ = ctx.client.comment(
-            id,
-            &format!(
-                "Before starting the agent, the worker stopped {} process(es) left running by a previous run:\n```\n{list}\n```",
-                orphans.len()
-            ),
-            "comment",
-        );
-    }
+    stop_orphans(ctx, id, &wt);
     let task = ctx.client.task(id).map_err(RunError::setup)?;
-
-    let mut prompt = agent_prompt(&task, &branch, &base, &wt);
-    if let Some(note) = &reset_note {
-        prompt.push_str(&format!("\nNote: {note} Check whether it holds work missing from `{branch}`.\n"));
-    }
     // Changements non commités d'une exécution précédente (agent arrêté par
     // une limite…) : l'agent repart de là.
     let resumed = resumed || !git::is_clean(&wt);
-    let announce = if resumed {
-        prompt.push_str(&format!(
-            "\nNote: a previous run on this task was interrupted. The worktree may already hold part \
-             of the work: check `git status`, `git log {base}..HEAD` and the task log before continuing.\n"
-        ));
-        format!("Worker resumed {agent} on branch `{branch}` after an interruption")
-    } else {
-        format!("Worker started {agent} on branch `{branch}`")
-    };
+    let (prompt, announce) = task_prompt(agent, &task, &branch, &base, &wt, reset_note.as_deref(), resumed);
     // Comparé après l'exécution : une branche déjà poussée (reprise, changements
     // demandés) ne compte pas comme un travail produit par cet agent.
     let before = git::work_state(&wt, &branch);
@@ -629,6 +628,63 @@ fn run_task(ctx: &Ctx, agent: &str, task: TaskDetail, project: Project, repo: Pa
     // `run_agent` n'échoue qu'avant d'avoir lancé l'agent.
     let (outcome, log_path, limit) = run_agent(ctx, agent, id, &wt, &prompt, "progress", &announce).map_err(RunError::setup)?;
     finish_task(ctx, agent, id, &wt, &branch, &base, (outcome, log_path, limit), before, started).map_err(RunError::run)
+}
+
+/// Branche de la tâche ; à défaut, une branche nommée d'après son titre est
+/// enregistrée sur le tableau.
+fn task_branch(ctx: &Ctx, task: &TaskDetail) -> Result<String> {
+    let branch = task.summary.branch.trim();
+    if !branch.is_empty() {
+        return Ok(branch.to_string());
+    }
+    let b = task_branch_name(task.summary.id, &task.summary.title);
+    ctx.client.set_branch(task.summary.id, &b)?;
+    Ok(b)
+}
+
+/// Agent d'une exécution précédente qui a survécu à son worker (tué hors
+/// systemd : `claude` est rattaché à init) : arrêté avant d'en lancer un
+/// second dans le même worktree.
+fn stop_orphans(ctx: &Ctx, id: i64, wt: &Path) {
+    let orphans = taskenv::stop_leftovers(wt);
+    if orphans.is_empty() {
+        return;
+    }
+    let list = taskenv::describe(&orphans);
+    println!("[#{id}] stopped {} process(es) left running by a previous run:\n{list}", orphans.len());
+    let _ = ctx.client.comment(
+        id,
+        &format!(
+            "Before starting the agent, the worker stopped {} process(es) left running by a previous run:\n```\n{list}\n```",
+            orphans.len()
+        ),
+        "comment",
+    );
+}
+
+/// Consigne de l'agent (avec la note de réinitialisation du worktree et
+/// l'avertissement de reprise) et annonce de son lancement sur le tableau.
+fn task_prompt(
+    agent: &str,
+    task: &TaskDetail,
+    branch: &str,
+    base: &str,
+    wt: &Path,
+    reset_note: Option<&str>,
+    resumed: bool,
+) -> (String, String) {
+    let mut prompt = agent_prompt(task, branch, base, wt);
+    if let Some(note) = reset_note {
+        prompt.push_str(&format!("\nNote: {note} Check whether it holds work missing from `{branch}`.\n"));
+    }
+    if !resumed {
+        return (prompt, format!("Worker started {agent} on branch `{branch}`"));
+    }
+    prompt.push_str(&format!(
+        "\nNote: a previous run on this task was interrupted. The worktree may already hold part \
+         of the work: check `git status`, `git log {base}..HEAD` and the task log before continuing.\n"
+    ));
+    (prompt, format!("Worker resumed {agent} on branch `{branch}` after an interruption"))
 }
 
 /// Suite de `run_task` une fois l'agent terminé.
@@ -644,24 +700,8 @@ fn finish_task(
     before: git::WorkState,
     started: Instant,
 ) -> Result<()> {
-    match &outcome {
-        Outcome::Lost(reason) => {
-            println!("[#{id}] stopped: the task was taken over ({reason}).");
-            return Ok(());
-        }
-        // Worktree conservé ; si la tâche a été reprise dans la file (de
-        // nouveau en cours, à nous), `interrupted_tasks` relance l'agent au
-        // tour suivant, une fois celui-ci terminé.
-        Outcome::Stopped(reason) => {
-            println!("[#{id}] agent stopped: {reason}.");
-            let _ = ctx.client.comment(
-                id,
-                &format!("The worker stopped {agent}: {reason}. The worktree is kept ({}).", wt.display()),
-                "comment",
-            );
-            return Ok(());
-        }
-        Outcome::Exited(_) | Outcome::TimedOut => {}
+    if report_stopped(ctx, agent, id, wt, &outcome) {
+        return Ok(());
     }
     // Filet de sécurité : les commits non poussés partent sur la branche de
     // la tâche (jamais sur la base).
@@ -695,30 +735,61 @@ fn finish_task(
         // worker suspend les agents au lieu de vider la file.
         let quick_failure = !produced && started.elapsed() < QUICK_FAILURE;
         if limit.is_some() || quick_failure {
-            let until = match limit.as_ref().and_then(|l| l.resets_at) {
-                Some(t) => UNIX_EPOCH + Duration::from_secs(t) + Duration::from_secs(60),
-                None => SystemTime::now() + QUICK_FAILURE_PAUSE,
-            };
-            ctx.pause_until(until);
-            let minutes = until.duration_since(SystemTime::now()).map_or(0, |d| d.as_secs().div_ceil(60));
-            let why = match &limit {
-                Some(l) => format!("The agent ({agent}) hit a usage limit: {}", l.message),
-                None => format!("The agent ({agent}) stopped right after starting, without producing anything."),
-            };
-            let note = format!(
-                "{why} Back to todo; the worker pauses agents for about {minutes} min.\n\nLast output (secrets masked; {}):\n```\n{}\n```",
-                agent_log_hint(id),
-                redact::log_excerpt(&log_path, 15, 1500)
-            );
-            ctx.client.release(id, Some("todo"), Some(&note))?;
-            eprintln!("[#{id}] {why} Back to todo; agents paused for about {minutes} min.");
-            return Ok(());
+            return pause_and_release(ctx, agent, id, &log_path, limit.as_ref());
         }
         ctx.client.move_to(id, "review", Some(&note))?;
         println!("[#{id}] agent did not submit; moved to review.");
     } else {
         println!("[#{id}] done: task is now {}.", task.summary.status);
     }
+    Ok(())
+}
+
+/// Agent arrêté par le worker (tâche reprise, déplacée…) : rien d'autre à
+/// faire que le signaler. Renvoie vrai dans ce cas.
+fn report_stopped(ctx: &Ctx, agent: &str, id: i64, wt: &Path, outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Lost(reason) => {
+            println!("[#{id}] stopped: the task was taken over ({reason}).");
+            true
+        }
+        // Worktree conservé ; si la tâche a été reprise dans la file (de
+        // nouveau en cours, à nous), `interrupted_tasks` relance l'agent au
+        // tour suivant, une fois celui-ci terminé.
+        Outcome::Stopped(reason) => {
+            println!("[#{id}] agent stopped: {reason}.");
+            let _ = ctx.client.comment(
+                id,
+                &format!("The worker stopped {agent}: {reason}. The worktree is kept ({}).", wt.display()),
+                "comment",
+            );
+            true
+        }
+        Outcome::Exited(_) | Outcome::TimedOut => false,
+    }
+}
+
+/// Agent arrêté par une limite d'utilisation ou aussitôt lancé : agents
+/// suspendus (jusqu'à la fin de la limite si elle est connue), tâche remise
+/// en todo.
+fn pause_and_release(ctx: &Ctx, agent: &str, id: i64, log_path: &Path, limit: Option<&agent_log::Limit>) -> Result<()> {
+    let until = match limit.and_then(|l| l.resets_at) {
+        Some(t) => UNIX_EPOCH + Duration::from_secs(t) + Duration::from_secs(60),
+        None => SystemTime::now() + QUICK_FAILURE_PAUSE,
+    };
+    ctx.pause_until(until);
+    let minutes = until.duration_since(SystemTime::now()).map_or(0, |d| d.as_secs().div_ceil(60));
+    let why = match limit {
+        Some(l) => format!("The agent ({agent}) hit a usage limit: {}", l.message),
+        None => format!("The agent ({agent}) stopped right after starting, without producing anything."),
+    };
+    let note = format!(
+        "{why} Back to todo; the worker pauses agents for about {minutes} min.\n\nLast output (secrets masked; {}):\n```\n{}\n```",
+        agent_log_hint(id),
+        redact::log_excerpt(log_path, 15, 1500)
+    );
+    ctx.client.release(id, Some("todo"), Some(&note))?;
+    eprintln!("[#{id}] {why} Back to todo; agents paused for about {minutes} min.");
     Ok(())
 }
 
@@ -1028,21 +1099,7 @@ fn gc_worktrees(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64], stuck:
             let branch = match ctx.client.task(id) {
                 Ok(t) if t.summary.status == "done" => t.summary.branch,
                 Ok(_) => {
-                    let idle = taskenv::cache_idle(&wt);
-                    if !max_idle.is_zero() && idle.is_some_and(|d| d > max_idle) {
-                        taskenv::clear_cache(&wt);
-                        println!(
-                            "[#{id}] purged the build cache of {} (unused for {} days).",
-                            wt.display(),
-                            idle.unwrap_or_default().as_secs() / 86_400
-                        );
-                    } else if let Some(size) = taskenv::trim_cache(&wt, ctx.cfg.worker.cache_max_gb) {
-                        println!(
-                            "[#{id}] emptied the build cache of {} ({} GB, over cache_max_gb).",
-                            wt.display(),
-                            size / 1_000_000_000
-                        );
-                    }
+                    gc_cache(ctx, id, &wt, max_idle);
                     continue;
                 }
                 Err(e) if status_of(&e) == Some(404) => String::new(),
@@ -1066,6 +1123,26 @@ fn gc_worktrees(ctx: &Ctx, local: &[(Project, PathBuf)], running: &[i64], stuck:
             }
             println!("[#{id}] removed the worktree of a finished or deleted task ({}).", wt.display());
         }
+    }
+}
+
+/// Cache de compilation du worktree d'une tâche non terminée : purgé s'il n'a
+/// servi depuis `max_idle` (zéro : jamais), réduit s'il dépasse `cache_max_gb`.
+fn gc_cache(ctx: &Ctx, id: i64, wt: &Path, max_idle: Duration) {
+    let idle = taskenv::cache_idle(wt);
+    if !max_idle.is_zero() && idle.is_some_and(|d| d > max_idle) {
+        taskenv::clear_cache(wt);
+        println!(
+            "[#{id}] purged the build cache of {} (unused for {} days).",
+            wt.display(),
+            idle.unwrap_or_default().as_secs() / 86_400
+        );
+    } else if let Some(size) = taskenv::trim_cache(wt, ctx.cfg.worker.cache_max_gb) {
+        println!(
+            "[#{id}] emptied the build cache of {} ({} GB, over cache_max_gb).",
+            wt.display(),
+            size / 1_000_000_000
+        );
     }
 }
 
@@ -1102,7 +1179,7 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
     if me.scope != "write" {
         bail!("The worker needs a read & write token.");
     }
-    let ctx = Ctx::new(cfg, client, format!("{}/{}", me.username, me.token));
+    let ctx = Ctx::new(cfg, client, me.claimer());
     signals::install();
     if opts.work {
         agent_command(&ctx.cfg, &opts.agent)?;
@@ -1115,134 +1192,213 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
         if opts.deploy { ", deploys approved tasks" } else { "" },
         if opts.work { "" } else { " (no agent work)" },
     );
-    let mut agents: Vec<(i64, JoinHandle<()>)> = vec![];
-    let mut deploying: Option<JoinHandle<()>> = None;
-    // Tâche du déploiement en cours (valable tant que `deploying` est `Some`).
-    let mut deploying_id: Option<i64> = None;
-    let mut warned_empty = false;
-    let mut pause_announced = false;
-    // Suspension des agents depuis le tableau, annoncée une fois.
-    let mut suspend_announced = false;
-    let mut last_gc: Option<Instant> = None;
-    let mut stuck_worktrees = std::collections::HashSet::new();
+    let mut worker = Worker {
+        ctx,
+        opts,
+        agents: vec![],
+        deploying: None,
+        deploying_id: None,
+        warned_empty: false,
+        pause_announced: false,
+        suspend_announced: false,
+        last_gc: None,
+        stuck_worktrees: HashSet::new(),
+    };
     loop {
         if stop_requested() {
-            shut_down(&ctx, agents, deploying);
+            worker.shut_down();
             return Ok(());
         }
-        for (id, h) in std::mem::take(&mut agents) {
+        worker.reap_finished();
+        let local = worker.local_projects();
+        let ids: Vec<String> = local.iter().map(|(p, _)| p.id.to_string()).collect();
+        let mut claimed = false;
+        worker.gc_if_due(&local);
+        if worker.opts.deploy && worker.deploying.is_none() && !local.is_empty() {
+            claimed |= worker.claim_deploy(&local, &ids);
+        }
+        // Pause des agents (limite d'utilisation…) : les déploiements continuent.
+        let paused = worker.agents_paused();
+        let work = worker.opts.work && !paused;
+        // D'abord les tâches interrompues (worker arrêté pendant qu'un agent
+        // travaillait), avant d'en prendre de nouvelles.
+        if work && worker.agents.len() < worker.opts.max_parallel {
+            claimed |= worker.resume_interrupted(&local);
+        }
+        if work {
+            claimed |= worker.claim_todo(&local, &ids);
+        }
+        if worker.opts.once && !claimed {
+            worker.finish_once();
+            return Ok(());
+        }
+        worker.wait_next_round(claimed);
+    }
+}
+
+/// État de la boucle du worker (`run`).
+struct Worker {
+    ctx: Ctx,
+    opts: WorkerOpts,
+    agents: Vec<(i64, JoinHandle<()>)>,
+    deploying: Option<JoinHandle<()>>,
+    /// Tâche du déploiement en cours (valable tant que `deploying` est `Some`).
+    deploying_id: Option<i64>,
+    warned_empty: bool,
+    pause_announced: bool,
+    /// Suspension des agents depuis le tableau, annoncée une fois.
+    suspend_announced: bool,
+    last_gc: Option<Instant>,
+    stuck_worktrees: HashSet<PathBuf>,
+}
+
+impl Worker {
+    fn shut_down(&mut self) {
+        shut_down(&self.ctx, std::mem::take(&mut self.agents), self.deploying.take());
+    }
+
+    /// Attend les threads terminés (agents, déploiement).
+    fn reap_finished(&mut self) {
+        for (id, h) in std::mem::take(&mut self.agents) {
             if h.is_finished() {
                 reap(&format!("[#{id}]"), h);
             } else {
-                agents.push((id, h));
+                self.agents.push((id, h));
             }
         }
-        if deploying.as_ref().is_some_and(|h| h.is_finished()) {
-            reap("deploy", deploying.take().unwrap());
+        if self.deploying.as_ref().is_some_and(|h| h.is_finished()) {
+            reap("deploy", self.deploying.take().unwrap());
         }
-        let local = match local_projects(&ctx, &opts.projects) {
+    }
+
+    /// Projets ayant un clone local (avertissement unique s'il n'y en a pas).
+    fn local_projects(&mut self) -> Vec<(Project, PathBuf)> {
+        let local = match local_projects(&self.ctx, &self.opts.projects) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("Could not list projects: {e:#}");
                 vec![]
             }
         };
-        if local.is_empty() && !warned_empty {
+        if local.is_empty() && !self.warned_empty {
             eprintln!(
                 "No project has a local clone: set the projects' git repository on the site, and clone them \
                  under {} (or map them in [projects] of {}).",
-                ctx.cfg.repos_root().display(),
+                self.ctx.cfg.repos_root().display(),
                 crate::config::config_path().display()
             );
-            warned_empty = true;
+            self.warned_empty = true;
         }
-        let ids: Vec<String> = local.iter().map(|(p, _)| p.id.to_string()).collect();
-        let mut claimed = false;
-        if last_gc.is_none_or(|t| t.elapsed() > GC_EVERY) {
-            last_gc = Some(Instant::now());
-            let mut running: Vec<i64> = agents.iter().map(|(id, _)| *id).collect();
-            // Le déploiement en cours (merge, rebase par l'agent) : son marqueur
-            // est celui de ce processus, que `held_by_live_worker` ignore.
-            running.extend(deploying_id.filter(|_| deploying.is_some()));
-            stuck_worktrees.retain(|wt: &PathBuf| wt.exists());
-            gc_worktrees(&ctx, &local, &running, &mut stuck_worktrees);
-        }
+        local
+    }
 
-        if opts.deploy && deploying.is_none() && !local.is_empty() {
-            let req = ClaimNext { projects: ids.clone(), status: Some("deploy".into()), ttl_minutes: Some(120) };
-            match ctx.client.claim_next(&req) {
+    /// Tâches que ce worker traite : agents et déploiement en cours (merge,
+    /// rebase par l'agent), dont le marqueur est celui de ce processus, que
+    /// `held_by_live_worker` ignore.
+    fn running(&self) -> Vec<i64> {
+        let mut running: Vec<i64> = self.agents.iter().map(|(id, _)| *id).collect();
+        running.extend(self.deploying_id.filter(|_| self.deploying.is_some()));
+        running
+    }
+
+    fn gc_if_due(&mut self, local: &[(Project, PathBuf)]) {
+        if self.last_gc.is_some_and(|t| t.elapsed() <= GC_EVERY) {
+            return;
+        }
+        self.last_gc = Some(Instant::now());
+        let running = self.running();
+        self.stuck_worktrees.retain(|wt: &PathBuf| wt.exists());
+        gc_worktrees(&self.ctx, local, &running, &mut self.stuck_worktrees);
+    }
+
+    /// Prend une tâche approuvée et lance son déploiement. Vrai si une tâche
+    /// a été prise.
+    fn claim_deploy(&mut self, local: &[(Project, PathBuf)], ids: &[String]) -> bool {
+        let req = ClaimNext { projects: ids.to_vec(), status: Some("deploy".into()), ttl_minutes: Some(120) };
+        match self.ctx.client.claim_next(&req) {
+            Ok(Next::Task(task)) => {
+                let task = *task;
+                self.deploying_id = Some(task.summary.id);
+                if let Some((project, repo)) = local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) {
+                    let (ctx2, project, repo, agent2) = (self.ctx.clone(), project.clone(), repo.clone(), self.opts.agent.clone());
+                    self.deploying = Some(thread::spawn(move || deploy::deploy_and_report(&ctx2, task, &project, &repo, false, &agent2)));
+                }
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!("Could not claim a deploy task: {e:#}");
+                false
+            }
+        }
+    }
+
+    /// Vrai si les agents sont en pause (annoncée une fois).
+    fn agents_paused(&mut self) -> bool {
+        match self.ctx.paused_for() {
+            Some(d) => {
+                if !self.pause_announced {
+                    println!("Agents paused for {} min (usage limit or failing agent).", d.as_secs().div_ceil(60));
+                    self.pause_announced = true;
+                }
+                true
+            }
+            None => {
+                self.pause_announced = false;
+                false
+            }
+        }
+    }
+
+    /// Relance les tâches interrompues, dans la limite des agents en
+    /// parallèle. Vrai si une tâche a été reprise.
+    fn resume_interrupted(&mut self, local: &[(Project, PathBuf)]) -> bool {
+        let mut claimed = false;
+        for (id, project, repo) in interrupted_tasks(&self.ctx, local, &self.running()) {
+            if self.agents.len() >= self.opts.max_parallel {
+                break;
+            }
+            match self.ctx.client.claim(id, Some(CLAIM_TTL_MINUTES), Some("progress")) {
+                Ok(task) => {
+                    claimed = true;
+                    println!("[#{id}] resuming an interrupted task.");
+                    let agent = project_agent(&project, &self.opts.agent).to_string();
+                    start_task(&self.ctx, &mut self.agents, &agent, task, project, repo, true);
+                }
+                Err(e) => eprintln!("[#{id}] could not resume the task: {e:#}"),
+            }
+        }
+        claimed
+    }
+
+    /// Prend des tâches « todo » tant qu'il reste de la place. Vrai si une
+    /// tâche a été prise.
+    fn claim_todo(&mut self, local: &[(Project, PathBuf)], ids: &[String]) -> bool {
+        let mut claimed = false;
+        while self.agents.len() < self.opts.max_parallel && !local.is_empty() {
+            let req = ClaimNext { projects: ids.to_vec(), status: Some("todo".into()), ttl_minutes: Some(CLAIM_TTL_MINUTES) };
+            match self.ctx.client.claim_next(&req) {
                 Ok(Next::Task(task)) => {
                     let task = *task;
                     claimed = true;
-                    deploying_id = Some(task.summary.id);
-                    if let Some((project, repo)) = local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) {
-                        let (ctx2, project, repo, agent2) = (ctx.clone(), project.clone(), repo.clone(), opts.agent.clone());
-                        deploying = Some(thread::spawn(move || deploy::deploy_and_report(&ctx2, task, &project, &repo, false, &agent2)));
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("Could not claim a deploy task: {e:#}"),
-            }
-        }
-        // Pause des agents (limite d'utilisation…) : les déploiements continuent.
-        let paused = ctx.paused_for();
-        match paused {
-            Some(d) if !pause_announced => {
-                println!("Agents paused for {} min (usage limit or failing agent).", d.as_secs().div_ceil(60));
-                pause_announced = true;
-            }
-            None => pause_announced = false,
-            _ => {}
-        }
-        let work = opts.work && paused.is_none();
-        // D'abord les tâches interrompues (worker arrêté pendant qu'un agent
-        // travaillait), avant d'en prendre de nouvelles.
-        if work && agents.len() < opts.max_parallel {
-            let mut running: Vec<i64> = agents.iter().map(|(id, _)| *id).collect();
-            // Le déploiement en cours (merge, rebase par l'agent) : son marqueur
-            // est celui de ce processus, que `held_by_live_worker` ignore.
-            running.extend(deploying_id.filter(|_| deploying.is_some()));
-            for (id, project, repo) in interrupted_tasks(&ctx, &local, &running) {
-                if agents.len() >= opts.max_parallel {
-                    break;
-                }
-                match ctx.client.claim(id, Some(CLAIM_TTL_MINUTES), Some("progress")) {
-                    Ok(task) => {
-                        claimed = true;
-                        println!("[#{id}] resuming an interrupted task.");
-                        let agent = project_agent(&project, &opts.agent).to_string();
-                        start_task(&ctx, &mut agents, &agent, task, project, repo, true);
-                    }
-                    Err(e) => eprintln!("[#{id}] could not resume the task: {e:#}"),
-                }
-            }
-        }
-        while work && agents.len() < opts.max_parallel && !local.is_empty() {
-            let req = ClaimNext { projects: ids.clone(), status: Some("todo".into()), ttl_minutes: Some(CLAIM_TTL_MINUTES) };
-            match ctx.client.claim_next(&req) {
-                Ok(Next::Task(task)) => {
-                    let task = *task;
-                    claimed = true;
-                    deploying_id = Some(task.summary.id);
-                    suspend_announced = false;
-                    match local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) {
-                        Some((project, repo)) => {
-                            let agent = project_agent(project, &opts.agent);
-                            if !start_task(&ctx, &mut agents, agent, task, project.clone(), repo.clone(), false) {
-                                break;
-                            }
-                        }
-                        None => break,
+                    self.deploying_id = Some(task.summary.id);
+                    self.suspend_announced = false;
+                    let Some((project, repo)) = local.iter().find(|(p, _)| Some(p.id) == task.summary.project_id) else {
+                        break;
+                    };
+                    let agent = project_agent(project, &self.opts.agent);
+                    if !start_task(&self.ctx, &mut self.agents, agent, task, project.clone(), repo.clone(), false) {
+                        break;
                     }
                 }
                 Ok(Next::None) => {
-                    suspend_announced = false;
+                    self.suspend_announced = false;
                     break;
                 }
                 Ok(Next::Suspended) => {
-                    if !suspend_announced {
+                    if !self.suspend_announced {
                         println!("Agents suspended from the board: current tasks go on, no new task is taken until the suspension is lifted.");
-                        suspend_announced = true;
+                        self.suspend_announced = true;
                     }
                     break;
                 }
@@ -1252,31 +1408,38 @@ pub fn run(cfg: Config, opts: WorkerOpts) -> Result<()> {
                 }
             }
         }
+        claimed
+    }
 
-        if opts.once && !claimed {
-            while !stop_requested() && (agents.iter().any(|(_, h)| !h.is_finished()) || deploying.as_ref().is_some_and(|h| !h.is_finished())) {
-                thread::sleep(Duration::from_millis(200));
-            }
-            if stop_requested() {
-                shut_down(&ctx, agents, deploying);
-                return Ok(());
-            }
-            for (id, h) in agents.drain(..) {
-                reap(&format!("[#{id}]"), h);
-            }
-            if let Some(h) = deploying.take() {
-                reap("deploy", h);
-            }
-            println!("Nothing left to do.");
-            return Ok(());
+    /// `--once` sans plus rien à prendre : attend la fin des agents et du
+    /// déploiement en cours.
+    fn finish_once(&mut self) {
+        while !stop_requested()
+            && (self.agents.iter().any(|(_, h)| !h.is_finished()) || self.deploying.as_ref().is_some_and(|h| !h.is_finished()))
+        {
+            thread::sleep(Duration::from_millis(200));
         }
-        // Attente du prochain tour (écourtée si une tâche se termine et qu'il
-        // reste de la place).
-        let deadline = Instant::now() + Duration::from_secs(opts.poll_seconds.max(5));
+        if stop_requested() {
+            self.shut_down();
+            return;
+        }
+        for (id, h) in self.agents.drain(..) {
+            reap(&format!("[#{id}]"), h);
+        }
+        if let Some(h) = self.deploying.take() {
+            reap("deploy", h);
+        }
+        println!("Nothing left to do.");
+    }
+
+    /// Attente du prochain tour (écourtée si une tâche se termine et qu'il
+    /// reste de la place).
+    fn wait_next_round(&self, claimed: bool) {
+        let deadline = Instant::now() + Duration::from_secs(self.opts.poll_seconds.max(5));
         while Instant::now() < deadline {
             thread::sleep(Duration::from_secs(2));
-            let freed = agents.iter().any(|(_, h)| h.is_finished()) || deploying.as_ref().is_some_and(|h| h.is_finished());
-            if freed || (opts.once && claimed) || stop_requested() {
+            let freed = self.agents.iter().any(|(_, h)| h.is_finished()) || self.deploying.as_ref().is_some_and(|h| h.is_finished());
+            if freed || (self.opts.once && claimed) || stop_requested() {
                 break;
             }
         }

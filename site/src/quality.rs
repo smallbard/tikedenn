@@ -142,8 +142,6 @@ const OPS: [&str; 10] = ["&&", "||", "=>", "->", "::", "==", "!=", "<=", ">=", "
 fn lex(s: &str, lang: Lang) -> Vec<Tok<'_>> {
     let mut lx = Lexer { b: s.as_bytes(), i: 0, line: 1, line_start: 0 };
     let mut out = vec![];
-    let slash = !matches!(lang, Lang::Python | Lang::Hash);
-    let hash = matches!(lang, Lang::Python | Lang::Hash);
     while lx.i < lx.b.len() {
         let c = lx.b[lx.i];
         if c.is_ascii_whitespace() {
@@ -151,15 +149,7 @@ fn lex(s: &str, lang: Lang) -> Vec<Tok<'_>> {
             continue;
         }
         let (start, line, col) = (lx.i, lx.line, lx.i - lx.line_start);
-        if (slash && lx.starts("//")) || (hash && c == b'#') {
-            while lx.i < lx.b.len() && lx.b[lx.i] != b'\n' {
-                lx.i += 1;
-            }
-            continue;
-        }
-        if slash && lx.starts("/*") {
-            lx.i += 2;
-            lx.skip_until("*/");
+        if lx.skip_comment(lang) {
             continue;
         }
         let kind = if lx.starts("\"\"\"") || (lang == Lang::Python && lx.starts("'''")) {
@@ -174,56 +164,14 @@ fn lex(s: &str, lang: Lang) -> Vec<Tok<'_>> {
             lx.quoted(b'`', true);
             Kind::Str
         } else if c == b'\'' && lang == Lang::Rust {
-            // Caractère ('a', '\n') ou durée de vie ('a, 'static).
-            let w = utf8_width(lx.at(1));
-            if lx.at(1) == b'\\' {
-                lx.quoted(b'\'', false);
-                Kind::Str
-            } else if lx.at(1) != b'\'' && lx.at(1 + w) == b'\'' {
-                lx.i += 2 + w;
-                Kind::Str
-            } else {
-                lx.i += 1;
-                Kind::Punct
-            }
+            lx.rust_quote()
         } else if c == b'\'' {
             lx.quoted(b'\'', false);
             Kind::Str
         } else if c.is_ascii_digit() {
-            lx.i += 1;
-            while lx.i < lx.b.len()
-                && (lx.b[lx.i].is_ascii_alphanumeric()
-                    || lx.b[lx.i] == b'_'
-                    || (lx.b[lx.i] == b'.' && lx.at(1).is_ascii_digit()))
-            {
-                lx.i += 1;
-            }
-            Kind::Num
+            lx.number()
         } else if is_ident_byte(c) {
-            while lx.i < lx.b.len() && is_ident_byte(lx.b[lx.i]) {
-                lx.i += 1;
-            }
-            let word = &s[start..lx.i];
-            // Chaîne brute Rust : r"…", r#"…"#, br"…".
-            if lang == Lang::Rust && (word == "r" || word == "br") && matches!(lx.at(0), b'"' | b'#') {
-                let after = lx.i;
-                let mut hashes = 0;
-                while lx.at(0) == b'#' {
-                    lx.i += 1;
-                    hashes += 1;
-                }
-                if lx.at(0) == b'"' {
-                    lx.i += 1;
-                    let end = format!("\"{}", "#".repeat(hashes));
-                    lx.skip_until(&end);
-                    Kind::Str
-                } else {
-                    lx.i = after;
-                    Kind::Ident
-                }
-            } else {
-                Kind::Ident
-            }
+            lx.word(lang)
         } else {
             lx.i += OPS.iter().find(|op| lx.starts(op)).map_or(1, |op| op.len());
             Kind::Punct
@@ -231,6 +179,80 @@ fn lex(s: &str, lang: Lang) -> Vec<Tok<'_>> {
         out.push(Tok { kind, text: &s[start..lx.i], line, col });
     }
     out
+}
+
+impl Lexer<'_> {
+    /// Saute un commentaire s'il commence ici.
+    fn skip_comment(&mut self, lang: Lang) -> bool {
+        let slash = !matches!(lang, Lang::Python | Lang::Hash);
+        let hash = matches!(lang, Lang::Python | Lang::Hash);
+        if (slash && self.starts("//")) || (hash && self.b[self.i] == b'#') {
+            while self.i < self.b.len() && self.b[self.i] != b'\n' {
+                self.i += 1;
+            }
+            return true;
+        }
+        if slash && self.starts("/*") {
+            self.i += 2;
+            self.skip_until("*/");
+            return true;
+        }
+        false
+    }
+
+    /// `'` en Rust : caractère ('a', '\n') ou durée de vie ('a, 'static).
+    fn rust_quote(&mut self) -> Kind {
+        let w = utf8_width(self.at(1));
+        if self.at(1) == b'\\' {
+            self.quoted(b'\'', false);
+            Kind::Str
+        } else if self.at(1) != b'\'' && self.at(1 + w) == b'\'' {
+            self.i += 2 + w;
+            Kind::Str
+        } else {
+            self.i += 1;
+            Kind::Punct
+        }
+    }
+
+    fn number(&mut self) -> Kind {
+        self.i += 1;
+        while self.i < self.b.len()
+            && (self.b[self.i].is_ascii_alphanumeric()
+                || self.b[self.i] == b'_'
+                || (self.b[self.i] == b'.' && self.at(1).is_ascii_digit()))
+        {
+            self.i += 1;
+        }
+        Kind::Num
+    }
+
+    /// Identifiant, ou chaîne brute Rust (r"…", r#"…"#, br"…").
+    fn word(&mut self, lang: Lang) -> Kind {
+        let start = self.i;
+        while self.i < self.b.len() && is_ident_byte(self.b[self.i]) {
+            self.i += 1;
+        }
+        let word = &self.b[start..self.i];
+        if lang != Lang::Rust || !(word == b"r" || word == b"br") || !matches!(self.at(0), b'"' | b'#') {
+            return Kind::Ident;
+        }
+        let after = self.i;
+        let mut hashes = 0;
+        while self.at(0) == b'#' {
+            self.i += 1;
+            hashes += 1;
+        }
+        if self.at(0) == b'"' {
+            self.i += 1;
+            let end = format!("\"{}", "#".repeat(hashes));
+            self.skip_until(&end);
+            Kind::Str
+        } else {
+            self.i = after;
+            Kind::Ident
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,27 +351,7 @@ fn function_header(header: &[Tok], lang: Lang) -> Option<(String, usize)> {
         _ => return None,
     };
     if let Some(p) = header.iter().position(|t| t.kind == Kind::Ident && keywords.contains(&t.text)) {
-        let mut j = p + 1;
-        // Méthode Go : func (r *T) Nom(…).
-        if lang == Lang::Go && header.get(j).map(|t| t.text) == Some("(") {
-            let mut depth = 0;
-            while let Some(t) = header.get(j) {
-                match t.text {
-                    "(" => depth += 1,
-                    ")" => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
-        let name = match header.get(j) {
-            Some(t) if t.kind == Kind::Ident => t.text.to_string(),
-            _ => assigned_name(&header[..p]).unwrap_or_else(|| "<anonymous>".into()),
-        };
-        return Some((name, header[p].line));
+        return Some(keyword_function(header, p, lang));
     }
     if matches!(lang, Lang::Rust | Lang::Go) {
         return None;
@@ -362,7 +364,36 @@ fn function_header(header: &[Tok], lang: Lang) -> Option<(String, usize)> {
     if matches!(first.text, "else" | "do" | "try" | "finally" | "return" | "new" | "case" | "throw") {
         return None;
     }
-    // Méthode / fonction C, Java, C#, TS… : `type nom(args) [modificateurs] {`.
+    c_like_function(header)
+}
+
+/// Fonction introduite par le mot-clé `header[p]` (`fn`, `func`…).
+fn keyword_function(header: &[Tok], p: usize, lang: Lang) -> (String, usize) {
+    let mut j = p + 1;
+    // Méthode Go : func (r *T) Nom(…).
+    if lang == Lang::Go && header.get(j).map(|t| t.text) == Some("(") {
+        let mut depth = 0;
+        while let Some(t) = header.get(j) {
+            match t.text {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    let name = match header.get(j) {
+        Some(t) if t.kind == Kind::Ident => t.text.to_string(),
+        _ => assigned_name(&header[..p]).unwrap_or_else(|| "<anonymous>".into()),
+    };
+    (name, header[p].line)
+}
+
+/// Méthode / fonction C, Java, C#, TS… : `type nom(args) [modificateurs] {`.
+fn c_like_function(header: &[Tok]) -> Option<(String, usize)> {
     let q = header.iter().position(|t| t.text == "(")?;
     let name = header.get(q.checked_sub(1)?)?;
     if name.kind != Kind::Ident || CONTROL.contains(&name.text) {
@@ -387,92 +418,22 @@ fn function_header(header: &[Tok], lang: Lang) -> Option<(String, usize)> {
 
 /// Fonctions des langages à accolades (blocs `{ }`).
 fn brace_functions(toks: &[Tok], lang: Lang) -> Vec<Function> {
-    let mut out: Vec<Function> = vec![];
-    // Complexité cyclomatique brute de chaque fonction de `out`, accumulée en
-    // signé (un `match` vaut −1 avant ses bras) et ramenée à 1 au minimum à la
-    // fin seulement.
-    let mut score: Vec<i32> = vec![];
-    // Pile des blocs ouverts : fonction éventuelle, profondeur de parenthèses
-    // à restaurer à la fermeture.
-    // à restaurer à la fermeture, bloc imbriqué au sens cognitif (corps d'un
-    // if, d'une boucle…).
-    let mut open: Vec<(Option<usize>, i32, bool)> = vec![];
-    let mut header_start = 0;
-    let mut depth = 0i32;
-    // Le prochain `{` (hors parenthèses) est le corps d'une structure.
-    let mut pending_nest = false;
-    // Dernier opérateur logique de l'expression courante (suites && / ||).
-    let mut last_logic = "";
+    let mut scan = BraceScan {
+        out: vec![],
+        score: vec![],
+        open: vec![],
+        header_start: 0,
+        depth: 0,
+        pending_nest: false,
+        last_logic: "",
+    };
     for i in 0..toks.len() {
-        let t = &toks[i];
-        if t.kind == Kind::Punct {
-            match t.text {
-                "{" if depth > 0 => {
-                    open.push((None, depth, false));
-                    depth = 0;
-                    last_logic = "";
-                    continue;
-                }
-                "{" => {
-                    let f = function_header(&toks[header_start..i], lang).map(|(name, line)| {
-                        out.push(Function { name, start: line, end: 0, complexity: 1, cognitive: 0 });
-                        score.push(1);
-                        out.len() - 1
-                    });
-                    open.push((f, depth, pending_nest && f.is_none()));
-                    pending_nest = false;
-                    last_logic = "";
-                    depth = 0;
-                    header_start = i + 1;
-                    continue;
-                }
-                "}" => {
-                    if let Some((f, d, _)) = open.pop() {
-                        if let Some(f) = f {
-                            out[f].end = t.line;
-                        }
-                        depth = d;
-                    }
-                    last_logic = "";
-                    header_start = i + 1;
-                    continue;
-                }
-                ";" if depth == 0 => {
-                    header_start = i + 1;
-                    pending_nest = false;
-                    last_logic = "";
-                }
-                ";" | "," => last_logic = "",
-                "(" | "[" => depth += 1,
-                ")" | "]" => depth -= 1,
-                _ => {}
-            }
+        if toks[i].kind == Kind::Punct && scan.punct(toks, i, lang) {
+            continue;
         }
-        // Fonction englobante la plus interne et profondeur d'imbrication
-        // (blocs de structures ouverts depuis son début).
-        let mut nesting = 0;
-        let mut current = None;
-        for (f, _, nests) in open.iter().rev() {
-            if f.is_some() {
-                current = *f;
-                break;
-            }
-            nesting += *nests as u32;
-        }
-        let Some(f) = current else { continue };
-        score[f] += decision(toks, i, lang);
-        let (base, nested, opens) = cognitive_step(toks, i, lang);
-        out[f].cognitive += base + if nested { nesting } else { 0 };
-        if opens {
-            pending_nest = true;
-        }
-        if matches!(t.text, "&&" | "||") && t.kind == Kind::Punct {
-            if last_logic != t.text {
-                out[f].cognitive += 1;
-            }
-            last_logic = t.text;
-        }
+        scan.count(toks, i, lang);
     }
+    let BraceScan { mut out, score, .. } = scan;
     for (f, s) in out.iter_mut().zip(score) {
         f.complexity = s.max(1) as u32;
     }
@@ -483,29 +444,107 @@ fn brace_functions(toks: &[Tok], lang: Lang) -> Vec<Function> {
     out
 }
 
-/// Fonctions Python (`def`, corps délimité par l'indentation).
-fn python_functions(toks: &[Tok]) -> Vec<Function> {
-    // Début de chaque ligne logique (hors parenthèses) : (ligne, colonne, index).
-    let mut starts: Vec<(usize, usize, usize)> = vec![];
-    let mut defs: Vec<(usize, usize, usize)> = vec![]; // (index du def, indentation, ligne)
-    let (mut depth, mut last_line) = (0i32, 0usize);
-    for (i, t) in toks.iter().enumerate() {
-        if t.line != last_line {
-            last_line = t.line;
-            if depth == 0 {
-                starts.push((t.line, t.col, i));
-            }
-        }
-        let line_first = starts.last().is_some_and(|s| s.0 == t.line && (s.2 == i || (s.2 + 1 == i && toks[s.2].text == "async")));
-        if t.kind == Kind::Ident && t.text == "def" && line_first {
-            defs.push((i, starts.last().map_or(0, |s| s.1), t.line));
-        }
+/// État du parcours de [`brace_functions`].
+struct BraceScan<'t> {
+    out: Vec<Function>,
+    /// Complexité cyclomatique brute de chaque fonction de `out`, accumulée en
+    /// signé (un `match` vaut −1 avant ses bras) et ramenée à 1 au minimum à
+    /// la fin seulement.
+    score: Vec<i32>,
+    /// Pile des blocs ouverts : fonction éventuelle, profondeur de
+    /// parenthèses à restaurer à la fermeture, bloc imbriqué au sens cognitif
+    /// (corps d'un if, d'une boucle…).
+    open: Vec<(Option<usize>, i32, bool)>,
+    header_start: usize,
+    depth: i32,
+    /// Le prochain `{` (hors parenthèses) est le corps d'une structure.
+    pending_nest: bool,
+    /// Dernier opérateur logique de l'expression courante (suites && / ||).
+    last_logic: &'t str,
+}
+
+impl<'t> BraceScan<'t> {
+    /// Ponctuation `toks[i]` : blocs, parenthèses, fin d'instruction. Vrai si
+    /// elle ouvre ou ferme un bloc (elle ne compte alors pas en complexité).
+    fn punct(&mut self, toks: &[Tok<'t>], i: usize, lang: Lang) -> bool {
+        let t = &toks[i];
         match t.text {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            "{" if self.depth > 0 => {
+                self.open.push((None, self.depth, false));
+                self.depth = 0;
+                self.last_logic = "";
+                return true;
+            }
+            "{" => {
+                let f = function_header(&toks[self.header_start..i], lang).map(|(name, line)| {
+                    self.out.push(Function { name, start: line, end: 0, complexity: 1, cognitive: 0 });
+                    self.score.push(1);
+                    self.out.len() - 1
+                });
+                self.open.push((f, self.depth, self.pending_nest && f.is_none()));
+                self.pending_nest = false;
+                self.last_logic = "";
+                self.depth = 0;
+                self.header_start = i + 1;
+                return true;
+            }
+            "}" => {
+                if let Some((f, d, _)) = self.open.pop() {
+                    if let Some(f) = f {
+                        self.out[f].end = t.line;
+                    }
+                    self.depth = d;
+                }
+                self.last_logic = "";
+                self.header_start = i + 1;
+                return true;
+            }
+            ";" if self.depth == 0 => {
+                self.header_start = i + 1;
+                self.pending_nest = false;
+                self.last_logic = "";
+            }
+            ";" | "," => self.last_logic = "",
+            "(" | "[" => self.depth += 1,
+            ")" | "]" => self.depth -= 1,
             _ => {}
         }
+        false
     }
+
+    /// Apport du token `toks[i]` aux complexités de la fonction englobante.
+    fn count(&mut self, toks: &[Tok<'t>], i: usize, lang: Lang) {
+        let t = &toks[i];
+        // Fonction englobante la plus interne et profondeur d'imbrication
+        // (blocs de structures ouverts depuis son début).
+        let mut nesting = 0;
+        let mut current = None;
+        for (f, _, nests) in self.open.iter().rev() {
+            if f.is_some() {
+                current = *f;
+                break;
+            }
+            nesting += *nests as u32;
+        }
+        let Some(f) = current else { return };
+        self.score[f] += decision(toks, i, lang);
+        let (base, nested, opens) = cognitive_step(toks, i, lang);
+        self.out[f].cognitive += base + if nested { nesting } else { 0 };
+        if opens {
+            self.pending_nest = true;
+        }
+        if matches!(t.text, "&&" | "||") && t.kind == Kind::Punct {
+            if self.last_logic != t.text {
+                self.out[f].cognitive += 1;
+            }
+            self.last_logic = t.text;
+        }
+    }
+}
+
+/// Fonctions Python (`def`, corps délimité par l'indentation).
+fn python_functions(toks: &[Tok]) -> Vec<Function> {
+    let (starts, defs) = python_lines(toks);
     let last = toks.last().map_or(0, |t| t.line);
     let mut out: Vec<Function> = defs
         .iter()
@@ -537,37 +576,81 @@ fn python_functions(toks: &[Tok]) -> Vec<Function> {
         }
         let Some(f) = innermost(line) else { continue };
         let nesting = nest_stack.iter().filter(|&&c| c > indents[f]).count() as u32;
-        let mut last_logic = "";
-        for i in first..end {
-            let t = &toks[i];
-            if decision(toks, i, Lang::Python) != 0 {
-                if let Some(g) = innermost(t.line) {
-                    out[g].complexity += 1;
-                }
-            }
-            if t.kind != Kind::Ident {
-                continue;
-            }
-            let cog = &mut out[f].cognitive;
-            match t.text {
-                "if" | "for" | "while" | "except" | "match" if i == first => *cog += 1 + nesting,
-                "elif" | "else" if i == first => *cog += 1,
-                // Ternaire, compréhension.
-                "if" | "for" => *cog += 1 + nesting,
-                "and" | "or" => {
-                    if last_logic != t.text {
-                        *cog += 1;
-                    }
-                    last_logic = t.text;
-                }
-                _ => {}
-            }
-        }
+        python_line(toks, first..end, &mut out, f, nesting, &innermost);
         if matches!(toks[first].text, "if" | "elif" | "else" | "for" | "while" | "except" | "match") {
             nest_stack.push(col);
         }
     }
     out
+}
+
+/// Début d'une ligne logique Python : (ligne, colonne, index du token).
+type LineStart = (usize, usize, usize);
+/// `def` Python : (index du token, indentation, ligne).
+type Def = (usize, usize, usize);
+
+/// Début de chaque ligne logique hors parenthèses et chaque `def`.
+fn python_lines(toks: &[Tok]) -> (Vec<LineStart>, Vec<Def>) {
+    let mut starts: Vec<LineStart> = vec![];
+    let mut defs: Vec<Def> = vec![];
+    let (mut depth, mut last_line) = (0i32, 0usize);
+    for (i, t) in toks.iter().enumerate() {
+        if t.line != last_line {
+            last_line = t.line;
+            if depth == 0 {
+                starts.push((t.line, t.col, i));
+            }
+        }
+        let line_first = starts.last().is_some_and(|s| s.0 == t.line && (s.2 == i || (s.2 + 1 == i && toks[s.2].text == "async")));
+        if t.kind == Kind::Ident && t.text == "def" && line_first {
+            defs.push((i, starts.last().map_or(0, |s| s.1), t.line));
+        }
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    (starts, defs)
+}
+
+/// Complexités apportées par la ligne logique `range` dans la fonction `f`
+/// (cognitive) et la fonction la plus interne de chaque token (cyclomatique).
+fn python_line(
+    toks: &[Tok],
+    range: std::ops::Range<usize>,
+    out: &mut [Function],
+    f: usize,
+    nesting: u32,
+    innermost: &impl Fn(usize) -> Option<usize>,
+) {
+    let first = range.start;
+    let mut last_logic = "";
+    for i in range {
+        let t = &toks[i];
+        if decision(toks, i, Lang::Python) != 0 {
+            if let Some(g) = innermost(t.line) {
+                out[g].complexity += 1;
+            }
+        }
+        if t.kind != Kind::Ident {
+            continue;
+        }
+        let cog = &mut out[f].cognitive;
+        match t.text {
+            "if" | "for" | "while" | "except" | "match" if i == first => *cog += 1 + nesting,
+            "elif" | "else" if i == first => *cog += 1,
+            // Ternaire, compréhension.
+            "if" | "for" => *cog += 1 + nesting,
+            "and" | "or" => {
+                if last_logic != t.text {
+                    *cog += 1;
+                }
+                last_logic = t.text;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Fonctions d'un fichier et leur complexité (vide si le langage n'est pas
@@ -941,8 +1024,14 @@ struct CorpusFile<'a> {
 /// où chercher les doublons.
 pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -> QualityReport {
     let mut report = QualityReport { corpus_truncated, ..Default::default() };
+    complexity(&mut report, changed);
+    duplicates(&mut report, changed, others);
+    report
+}
 
-    // Complexité.
+/// Complexité des fonctions touchées par la branche, les plus complexes
+/// d'abord.
+fn complexity(report: &mut QualityReport, changed: &[Changed]) {
     let mut funcs: Vec<ComplexityItem> = changed
         .iter()
         .filter_map(|c| lang_of(&c.path).map(|l| touched_functions(c, l)))
@@ -961,8 +1050,46 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
     report.max_cognitive = funcs.iter().map(|f| f.cognitive).max().unwrap_or(0);
     funcs.truncate(MAX_FUNCTIONS);
     report.functions = funcs;
+}
 
-    // Duplication : empreintes de fenêtres de lignes normalisées.
+/// Duplication : empreintes de fenêtres de lignes normalisées, blocs
+/// dupliqués des lignes ajoutées, les plus gros d'abord.
+fn duplicates(report: &mut QualityReport, changed: &[Changed], others: &[Source]) {
+    let corpus = dup_corpus(changed, others);
+    report.scanned_files = corpus.len();
+    let windows = window_index(&corpus);
+    let mut search = DupSearch {
+        corpus: &corpus,
+        changed,
+        windows: &windows,
+        blocks: vec![],
+        seen_keys: HashSet::new(),
+        dup_lines: HashSet::new(),
+    };
+    for fi in 0..corpus.len() {
+        report.added_lines += search.scan_file(fi);
+    }
+    report.duplicated_lines = search.dup_lines.len();
+    let mut blocks = search.blocks;
+    // Blocs de même forme dans un même fichier : ancres distinguées par
+    // leur rang (ordre de création : position dans le fichier).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for b in &mut blocks {
+        let k = counts.entry(b.anchor.clone()).or_default();
+        if *k > 0 {
+            b.anchor = format!("{}#{k}", b.anchor);
+        }
+        *k += 1;
+    }
+    blocks.sort_by_key(|b| std::cmp::Reverse(b.lines * (b.others.len() + 1)));
+    report.hidden_duplicates = blocks.len().saturating_sub(MAX_DUPLICATES);
+    blocks.truncate(MAX_DUPLICATES);
+    report.duplicates = blocks;
+}
+
+/// Corpus de duplication : fichiers modifiés (nouvelle version) puis reste du
+/// dépôt, dans un langage connu.
+fn dup_corpus<'a>(changed: &'a [Changed], others: &'a [Source]) -> Vec<CorpusFile<'a>> {
     let mut corpus: Vec<CorpusFile> = vec![];
     for (ci, c) in changed.iter().enumerate() {
         if let (Some(lang), Some(text)) = (lang_of(&c.path), c.new_text.as_deref()) {
@@ -974,14 +1101,25 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
             corpus.push(CorpusFile { path: &o.path, sig: sig_lines(&o.text, lang), changed: None });
         }
     }
-    report.scanned_files = corpus.len();
+    corpus
+}
+
+/// Empreintes des fenêtres de `WINDOW` lignes du corpus.
+struct WindowIndex {
+    /// Occurrences (fichier, fenêtre) de chaque empreinte ; `None` au-delà de
+    /// `MAX_OCCURRENCES`.
+    index: HashMap<u64, Option<Vec<(usize, usize)>>>,
+    /// Empreinte de chaque fenêtre de chaque fichier (`None` : ignorée).
+    hashes: Vec<Vec<Option<u64>>>,
+}
+
+fn window_index(corpus: &[CorpusFile]) -> WindowIndex {
     let window_hash = |f: &CorpusFile, s: usize| -> Option<u64> {
         let w = &f.sig[s..s + WINDOW];
         // Fenêtre trop répétitive (champs, lignes identiques) : ignorée.
         let distinct: HashSet<u64> = w.iter().map(|l| l.norm).collect();
         (distinct.len() >= 4).then(|| hash_of(&w.iter().map(|l| l.norm).collect::<Vec<_>>()))
     };
-    // Occurrences de chaque empreinte ; `None` au-delà de `MAX_OCCURRENCES`.
     let mut index: HashMap<u64, Option<Vec<(usize, usize)>>> = HashMap::new();
     let mut hashes: Vec<Vec<Option<u64>>> = vec![];
     for (fi, f) in corpus.iter().enumerate() {
@@ -1007,96 +1145,118 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
             }
         }
     }
+    WindowIndex { index, hashes }
+}
 
-    let mut blocks: Vec<DupBlock> = vec![];
-    let mut seen_keys: HashSet<Vec<(usize, usize)>> = HashSet::new();
-    let mut dup_lines: HashSet<(usize, usize)> = HashSet::new();
-    for (fi, f) in corpus.iter().enumerate() {
-        let Some(ci) = f.changed else { continue };
-        let added = &changed[ci].added;
-        report.added_lines += f.sig.iter().filter(|l| added.contains(&l.line)).count();
+/// Occurrence parallèle d'un bloc en cours d'extension : (fichier, première
+/// fenêtre, fenêtre courante).
+type Occurrence = (usize, usize, usize);
+
+/// Recherche des blocs dupliqués des fichiers modifiés.
+struct DupSearch<'a> {
+    corpus: &'a [CorpusFile<'a>],
+    changed: &'a [Changed],
+    windows: &'a WindowIndex,
+    blocks: Vec<DupBlock>,
+    /// Ensembles d'occurrences déjà signalés (un bloc vu de chaque côté).
+    seen_keys: HashSet<Vec<(usize, usize)>>,
+    /// Lignes ajoutées dupliquées (fichier, ligne).
+    dup_lines: HashSet<(usize, usize)>,
+}
+
+impl DupSearch<'_> {
+    /// Cherche les blocs dupliqués du fichier `fi` s'il est modifié ; renvoie
+    /// son nombre de lignes significatives ajoutées.
+    fn scan_file(&mut self, fi: usize) -> usize {
+        let (corpus, windows) = (self.corpus, self.windows);
+        let f = &corpus[fi];
+        let Some(ci) = f.changed else { return 0 };
+        let added = &self.changed[ci].added;
         // Fenêtres majoritairement ajoutées (somme glissante des lignes ajoutées).
         let is_added: Vec<usize> = f.sig.iter().map(|l| added.contains(&l.line) as usize).collect();
         let mut prefix = vec![0usize; is_added.len() + 1];
         for (k, a) in is_added.iter().enumerate() {
             prefix[k + 1] = prefix[k] + a;
         }
-        let hs = &hashes[fi];
+        let hs = &windows.hashes[fi];
         // Empreinte de la fenêtre `s` si elle est à comparer.
         let target = |s: usize| hs[s].filter(|_| (prefix[s + WINDOW] - prefix[s]) * 2 >= WINDOW);
-        // Occurrence (g, t) de la fenêtre `s` ailleurs (pas chevauchante).
-        let elsewhere = |s: usize, g: usize, t: usize| g != fi || t.abs_diff(s) >= WINDOW;
         let mut s = 0;
         while s < hs.len() {
-            let Some(h) = target(s) else {
+            let Some((e, cur)) = target(s).and_then(|h| self.extend(fi, s, h, &target)) else {
                 s += 1;
                 continue;
             };
-            let Some(Some(occ)) = index.get(&h) else {
-                s += 1;
-                continue;
-            };
-            // Extension du bloc tant qu'une occurrence continue en parallèle.
-            let mut cur: Vec<(usize, usize, usize)> =
-                occ.iter().filter(|&&(g, t)| elsewhere(s, g, t)).map(|&(g, t)| (g, t, t)).collect();
-            if cur.is_empty() {
-                s += 1;
-                continue;
-            }
-            let mut e = s;
-            while let Some(h) = (e + 1 < hs.len()).then(|| target(e + 1)).flatten() {
-                let next: Vec<_> = cur
-                    .iter()
-                    .filter(|&&(g, _, t)| hashes[g].get(t + 1) == Some(&Some(h)) && elsewhere(e + 1, g, t + 1))
-                    .map(|&(g, t0, t)| (g, t0, t + 1))
-                    .collect();
-                if next.is_empty() {
-                    break;
-                }
-                cur = next;
-                e += 1;
-            }
-            let len = e + WINDOW - s;
-            let exact_of = |g: usize, t: usize| corpus[g].sig[t..t + len].iter().map(|l| l.exact).collect::<Vec<_>>();
-            let mine = exact_of(fi, s);
-            let mut others: Vec<(usize, usize, bool)> = cur
-                .iter()
-                .map(|&(g, t0, _)| (g, t0, exact_of(g, t0) == mine))
-                .filter(|&(_, _, identical)| identical || len >= MIN_SIMILAR_LINES)
-                .collect();
-            if !others.is_empty() {
-                for l in &f.sig[s..s + len] {
-                    if added.contains(&l.line) {
-                        dup_lines.insert((fi, l.line));
-                    }
-                }
-                let mut key: Vec<(usize, usize)> = others.iter().map(|&(g, t, _)| (g, t)).collect();
-                key.push((fi, s));
-                key.sort_unstable();
-                if seen_keys.insert(key) {
-                    others.sort_by_key(|&(g, t, identical)| (!identical, corpus[g].changed.is_none(), g, t));
-                    blocks.push(make_block(&corpus, changed, fi, s, len, &others));
-                }
-            }
+            self.record(fi, s, e + WINDOW - s, &cur, added);
             s = e + 1;
         }
+        prefix[is_added.len()]
     }
-    report.duplicated_lines = dup_lines.len();
-    // Blocs de même forme dans un même fichier : ancres distinguées par
-    // leur rang (ordre de création : position dans le fichier).
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for b in &mut blocks {
-        let k = counts.entry(b.anchor.clone()).or_default();
-        if *k > 0 {
-            b.anchor = format!("{}#{k}", b.anchor);
+
+    /// Étend le bloc commençant à la fenêtre `s` (empreinte `h`) du fichier
+    /// `fi` tant qu'une occurrence continue en parallèle : dernière fenêtre du
+    /// bloc et occurrences (fichier, début, fin). `None` sans occurrence
+    /// ailleurs.
+    fn extend(
+        &self,
+        fi: usize,
+        s: usize,
+        h: u64,
+        target: &impl Fn(usize) -> Option<u64>,
+    ) -> Option<(usize, Vec<Occurrence>)> {
+        let Some(Some(occ)) = self.windows.index.get(&h) else { return None };
+        let hashes = &self.windows.hashes;
+        // Occurrence (g, t) de la fenêtre `s` ailleurs (pas chevauchante).
+        let elsewhere = |s: usize, g: usize, t: usize| g != fi || t.abs_diff(s) >= WINDOW;
+        let mut cur: Vec<Occurrence> =
+            occ.iter().filter(|&&(g, t)| elsewhere(s, g, t)).map(|&(g, t)| (g, t, t)).collect();
+        if cur.is_empty() {
+            return None;
         }
-        *k += 1;
+        let mut e = s;
+        while let Some(h) = (e + 1 < hashes[fi].len()).then(|| target(e + 1)).flatten() {
+            let next: Vec<_> = cur
+                .iter()
+                .filter(|&&(g, _, t)| hashes[g].get(t + 1) == Some(&Some(h)) && elsewhere(e + 1, g, t + 1))
+                .map(|&(g, t0, t)| (g, t0, t + 1))
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            cur = next;
+            e += 1;
+        }
+        Some((e, cur))
     }
-    blocks.sort_by_key(|b| std::cmp::Reverse(b.lines * (b.others.len() + 1)));
-    report.hidden_duplicates = blocks.len().saturating_sub(MAX_DUPLICATES);
-    blocks.truncate(MAX_DUPLICATES);
-    report.duplicates = blocks;
-    report
+
+    /// Enregistre le bloc de `len` lignes significatives commençant à `s`
+    /// dans le fichier `fi`, s'il a des occurrences identiques ou assez
+    /// longues.
+    fn record(&mut self, fi: usize, s: usize, len: usize, cur: &[Occurrence], added: &HashSet<usize>) {
+        let corpus = self.corpus;
+        let exact_of = |g: usize, t: usize| corpus[g].sig[t..t + len].iter().map(|l| l.exact).collect::<Vec<_>>();
+        let mine = exact_of(fi, s);
+        let mut others: Vec<(usize, usize, bool)> = cur
+            .iter()
+            .map(|&(g, t0, _)| (g, t0, exact_of(g, t0) == mine))
+            .filter(|&(_, _, identical)| identical || len >= MIN_SIMILAR_LINES)
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        for l in &corpus[fi].sig[s..s + len] {
+            if added.contains(&l.line) {
+                self.dup_lines.insert((fi, l.line));
+            }
+        }
+        let mut key: Vec<(usize, usize)> = others.iter().map(|&(g, t, _)| (g, t)).collect();
+        key.push((fi, s));
+        key.sort_unstable();
+        if self.seen_keys.insert(key) {
+            others.sort_by_key(|&(g, t, identical)| (!identical, corpus[g].changed.is_none(), g, t));
+            self.blocks.push(make_block(corpus, self.changed, fi, s, len, &others));
+        }
+    }
 }
 
 fn make_loc(corpus: &[CorpusFile], changed: &[Changed], g: usize, t: usize, len: usize, identical: bool) -> Loc {

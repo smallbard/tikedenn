@@ -13,7 +13,7 @@ use crate::git::{self, base_branch, git, git_ok, remote_branch_exists};
 use crate::redact;
 use crate::render::prompt_markdown;
 use crate::worker::{
-    agent_log_hint, deploy_worktree, log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome,
+    agent_log_hint, deploy_worktree, hygiene_rules, log_file, prepare_worktree, project_agent, run_agent, task_worktree, Ctx, Outcome,
     RunningMarker,
 };
 use anyhow::{bail, Context, Result};
@@ -230,7 +230,7 @@ fn merge_push_publish(
 }
 
 /// Consigne donnée à l'agent pour rebaser la branche d'une tâche approuvée.
-fn rebase_prompt(task: &TaskDetail, c: &MergeConflict) -> String {
+fn rebase_prompt(task: &TaskDetail, c: &MergeConflict, wt: &Path) -> String {
     let (id, branch, base) = (task.summary.id, &c.branch, &c.base);
     format!(
         r#"You are an autonomous coding agent. Task #{id} of the Tikedenn board was approved by a human, but its branch
@@ -253,9 +253,10 @@ Your only job is to rebase `{branch}` on `{base}`:
 4. Do not change the task's status (no `tkd submit`, `tkd release`): the worker checks the result and sends the task
    back to human review, who will read your resolution.
 If you cannot resolve the conflicts safely, run `git rebase --abort` and explain why.
-Put temporary files (test databases, logs) in `$TIKEDENN_TMP` and build directories in `$TIKEDENN_CACHE` (kept between
-sessions; `CARGO_TARGET_DIR` already points there), never in `/tmp`, and stop any server you start before you finish.
-End with a short report: the conflicting files, how you resolved each one, and the tests you ran."#,
+End with a short report: the conflicting files, how you resolved each one, and the tests you ran.
+
+{hygiene}"#,
+        hygiene = hygiene_rules(wt),
         card = prompt_markdown(task),
         detail = c.detail.trim(),
     )
@@ -289,7 +290,7 @@ fn rebase_with_agent(ctx: &Ctx, agent: &str, task: &TaskDetail, project: &Projec
 
     println!("[#{id}] merge conflict: asking {agent} to rebase `{branch}` on `{base}`");
     let announce = format!("Merge conflict with `{base}`: the worker asked {agent} to rebase `{branch}`");
-    let (outcome, log_path, _limit) = run_agent(ctx, agent, id, &wt, &rebase_prompt(task, c), "deploy", &announce)?;
+    let (outcome, log_path, _limit) = run_agent(ctx, agent, id, &wt, &rebase_prompt(task, c, &wt), "deploy", &announce)?;
     let tail = redact::log_excerpt(&log_path, 30, 3000);
     let what = match &outcome {
         Outcome::Lost(reason) => bail!("the task was taken over ({reason})."),

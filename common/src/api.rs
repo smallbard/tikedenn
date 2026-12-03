@@ -12,6 +12,13 @@ pub struct Me {
     pub scope: String,
 }
 
+impl Me {
+    /// Identité de prise en charge des tâches (« utilisateur/token »).
+    pub fn claimer(&self) -> String {
+        format!("{}/{}", self.username, self.token)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Project {
     pub id: i64,

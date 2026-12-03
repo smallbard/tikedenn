@@ -169,7 +169,7 @@ fn patch_lines(
             if !render {
                 continue;
             }
-            let pick = |v: &Vec<String>, n: Option<u32>| n.and_then(|n| v.get(n as usize - 1)).cloned();
+            let pick = |v: &[String], n: Option<u32>| n.and_then(|n| colored_line(v, n)).cloned();
             let text = String::from_utf8_lossy(line.content());
             let html = match kind {
                 "del" => pick(&colored.old, line.old_lineno()),
@@ -183,6 +183,12 @@ fn patch_lines(
         }
     }
     Ok((lines, added, deleted))
+}
+
+/// Ligne `n` (à partir de 1) d'une version colorée ; `None` hors bornes,
+/// y compris pour `n == 0`.
+fn colored_line(v: &[String], n: u32) -> Option<&String> {
+    v.get((n as usize).checked_sub(1)?)
 }
 
 /// Octets de sources coloriés au plus par affichage du diff.
@@ -636,18 +642,29 @@ fn compute_branch_diff(params: &DiffParams, progress: &Progress) -> Result<Branc
     let diff = repo
         .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), None)
         .map_err(|e| format!("Could not compute the diff: {e}"))?;
+    let (files, quality) = collect_diff(&repo, &diff, &head_tree, progress)?;
+    progress.set(Stage::Done, 1.0);
+    Ok(BranchDiff { base, head: head_oid.to_string(), files, quality })
+}
 
+/// Rendu de chaque fichier du diff puis analyses (qualité, SAST) des lignes
+/// ajoutées ; `head_tree` fournit le corpus des doublons.
+fn collect_diff(
+    repo: &Repository,
+    diff: &git2::Diff,
+    head_tree: &git2::Tree,
+    progress: &Progress,
+) -> Result<(Vec<DiffFile>, QualityReport), DiffError> {
     let mut acc = DiffCollector::new();
     let total = diff.deltas().len().max(1);
     for (idx, delta) in diff.deltas().enumerate() {
         progress.check()?;
         progress.set(Stage::Diffing, idx as f32 / total as f32);
-        acc.add_file(&repo, &diff, idx, &delta)?;
+        acc.add_file(repo, diff, idx, &delta)?;
     }
     progress.check()?;
-    let quality = acc.analyze(&repo, &head_tree, progress)?;
-    progress.set(Stage::Done, 1.0);
-    Ok(BranchDiff { base, head: head_oid.to_string(), files: acc.files, quality })
+    let quality = acc.analyze(repo, head_tree, progress)?;
+    Ok((acc.files, quality))
 }
 
 /// Arbres du point de divergence et du commit de la branche.
@@ -1068,6 +1085,308 @@ mod tests {
             // L'indentation des lignes de contexte est conservée.
             assert!(lines.iter().any(|l| l.kind == "ctx" && l.html == "  l1"));
         });
+    }
+
+    /// Dépôt nu jetable (supprimé au `drop`) où l'on écrit des arbres.
+    struct TestRepo {
+        dir: PathBuf,
+        repo: Repository,
+    }
+
+    impl TestRepo {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tkd-git-diff-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let repo = Repository::init_bare(&dir).unwrap();
+            TestRepo { dir, repo }
+        }
+
+        /// Arbre contenant exactement `files` (chemin, contenu).
+        fn tree(&self, files: &[(&str, &[u8])]) -> git2::Tree<'_> {
+            let mut index = git2::Index::new().unwrap();
+            for (path, content) in files {
+                let id = self.repo.blob(content).unwrap();
+                let t = git2::IndexTime::new(0, 0);
+                index
+                    .add(&git2::IndexEntry {
+                        ctime: t,
+                        mtime: t,
+                        dev: 0,
+                        ino: 0,
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        file_size: content.len() as u32,
+                        id,
+                        flags: 0,
+                        flags_extended: 0,
+                        path: path.as_bytes().to_vec(),
+                    })
+                    .unwrap();
+            }
+            self.repo.find_tree(index.write_tree_to(&self.repo).unwrap()).unwrap()
+        }
+
+        /// Fichiers et rapport de qualité du diff `base` → `head`, avec
+        /// détection des renommages si `renames`.
+        fn collect(&self, base: &[(&str, &[u8])], head: &[(&str, &[u8])], renames: bool) -> (Vec<DiffFile>, QualityReport) {
+            let (t1, t2) = (self.tree(base), self.tree(head));
+            let mut diff = self.repo.diff_tree_to_tree(Some(&t1), Some(&t2), None).unwrap();
+            if renames {
+                diff.find_similar(Some(git2::DiffFindOptions::new().renames(true))).unwrap();
+            }
+            collect_diff(&self.repo, &diff, &t2, &Progress::default()).unwrap()
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn file<'a>(files: &'a [DiffFile], path: &str) -> &'a DiffFile {
+        files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("{path} absent du diff"))
+    }
+
+    /// HTML attendu de la ligne `n` (à partir de 1) de `text` : version
+    /// colorée si le langage est connu, texte échappé sinon.
+    fn line_html(path: &str, text: &str, n: usize) -> String {
+        highlight::highlight_lines(path, text, usize::MAX)
+            .and_then(|v| v.get(n - 1).cloned())
+            .unwrap_or_else(|| highlight::escape(text.lines().nth(n - 1).unwrap()))
+    }
+
+    fn kinds(f: &DiffFile) -> Vec<&'static str> {
+        f.lines.iter().map(|l| l.kind).collect()
+    }
+
+    fn consts(n: usize) -> String {
+        (1..=n).map(|i| format!("const C{i}: u32 = {i};\n")).collect()
+    }
+
+    #[test]
+    fn colored_line_bounds() {
+        let v = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(colored_line(&v, 0), None);
+        assert_eq!(colored_line(&v, 1).map(String::as_str), Some("a"));
+        assert_eq!(colored_line(&v, 2).map(String::as_str), Some("b"));
+        assert_eq!(colored_line(&v, 3), None);
+        assert_eq!(colored_line(&[], 1), None);
+    }
+
+    #[test]
+    fn diff_of_added_deleted_and_modified_files() {
+        let t = TestRepo::new("files");
+        let old = consts(30);
+        // Trois hunks : ligne 3 modifiée, ligne insérée après la 14 (décale la
+        // suite), ligne 25 (26 dans la nouvelle version) modifiée.
+        let new = old
+            .replace("const C3: u32 = 3;\n", "const C3: u32 = 33;\n")
+            .replace("const C14: u32 = 14;\n", "const C14: u32 = 14;\nconst INSERTED: u32 = 0;\n")
+            .replace("const C25: u32 = 25;\n", "const C25: u32 = 2500;\n");
+        let gone = "a\nb\nc\n";
+        let base: &[(&str, &[u8])] =
+            &[("src/keep.rs", old.as_bytes()), ("src/gone.txt", gone.as_bytes()), ("img.bin", b"\0\x01\x02")];
+        let head: &[(&str, &[u8])] =
+            &[("src/keep.rs", new.as_bytes()), ("src/new.txt", b"x <y>\ny\n"), ("img.bin", b"\0\x01\x03")];
+        let (files, _) = t.collect(base, head, false);
+        assert_eq!(files.len(), 4);
+
+        // Fichier modifié : trois en-têtes, numéros et couleurs de la bonne
+        // version pour chaque ligne.
+        let keep = file(&files, "src/keep.rs");
+        assert_eq!((keep.added, keep.deleted, keep.binary), (3, 2, false));
+        assert_eq!(kinds(keep).iter().filter(|k| **k == "hdr").count(), 3);
+        let mut seen_added = vec![];
+        for l in &keep.lines {
+            match l.kind {
+                "add" | "ctx" => {
+                    let n = l.new_no.unwrap() as usize;
+                    assert_eq!(l.html, line_html("src/keep.rs", &new, n), "ligne {n}");
+                    if l.kind == "add" {
+                        seen_added.push(n);
+                    }
+                }
+                _ => assert!(l.new_no.is_none()),
+            }
+        }
+        assert_eq!(seen_added, vec![3, 15, 26]);
+        let dels: Vec<&str> = keep.lines.iter().filter(|l| l.kind == "del").map(|l| l.html.as_str()).collect();
+        assert_eq!(dels, vec![line_html("src/keep.rs", &old, 3), line_html("src/keep.rs", &old, 25)]);
+
+        // Fichier ajouté : un hunk, toutes les lignes ajoutées, numérotées
+        // depuis 1 (pas de version « avant » à colorer).
+        let added = file(&files, "src/new.txt");
+        assert_eq!((added.added, added.deleted), (2, 0));
+        assert_eq!(kinds(added), vec!["hdr", "add", "add"]);
+        assert_eq!(added.lines[1].new_no, Some(1));
+        assert_eq!(added.lines[1].html, line_html("src/new.txt", "x <y>\ny\n", 1));
+        assert!(added.lines[1].html.contains("&lt;y&gt;"));
+        assert_eq!(added.lines[2].new_no, Some(2));
+
+        // Fichier supprimé : désigné par son ancien chemin, aucune ligne
+        // numérotée dans la nouvelle version.
+        let deleted = file(&files, "src/gone.txt");
+        assert_eq!((deleted.added, deleted.deleted), (0, 3));
+        assert_eq!(kinds(deleted), vec!["hdr", "del", "del", "del"]);
+        assert!(deleted.lines.iter().all(|l| l.new_no.is_none()));
+        assert_eq!(deleted.lines[1].html, line_html("src/gone.txt", gone, 1));
+
+        let bin = file(&files, "img.bin");
+        assert!(bin.binary && bin.lines.is_empty());
+    }
+
+    #[test]
+    fn diff_of_renamed_files() {
+        let t = TestRepo::new("rename");
+        let old = consts(20);
+        let new = old.replace("const C10: u32 = 10;\n", "const C10: u32 = 1000;\n");
+        let base: &[(&str, &[u8])] = &[("src/old_name.rs", old.as_bytes())];
+        let head: &[(&str, &[u8])] = &[("src/new_name.rs", new.as_bytes())];
+
+        // Sans détection des renommages (cas de `compute_branch_diff`) :
+        // suppression de l'ancien chemin, ajout du nouveau.
+        let (files, _) = t.collect(base, head, false);
+        let paths: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.added, f.deleted)).collect();
+        assert_eq!(paths, vec![("src/new_name.rs", 20, 0), ("src/old_name.rs", 0, 20)]);
+
+        // Avec détection : un seul fichier, au nouveau chemin, réduit à la
+        // ligne modifiée ; numéros et couleurs de chaque côté.
+        let (files, _) = t.collect(base, head, true);
+        assert_eq!(files.len(), 1);
+        let f = &files[0];
+        assert_eq!((f.path.as_str(), f.added, f.deleted), ("src/new_name.rs", 1, 1));
+        let add = f.lines.iter().find(|l| l.kind == "add").unwrap();
+        assert_eq!(add.new_no, Some(10));
+        assert_eq!(add.html, line_html("src/new_name.rs", &new, 10));
+        let del = f.lines.iter().find(|l| l.kind == "del").unwrap();
+        assert_eq!(del.html, line_html("src/old_name.rs", &old, 10));
+    }
+
+    #[test]
+    fn diff_quality_and_excerpts() {
+        let t = TestRepo::new("quality");
+        let block = "    let total = items.iter().map(|i| i.price).sum::<u32>();\n    if total > limit { return Err(\"too much\".into()); }\n    let tax = total * rate / 100;\n    log::info!(\"total {} tax {}\", total, tax);\n    let net = total + tax;\n    store.save(net)?;\n    notify(user, net);\n    Ok(net)\n";
+        let legacy = format!("fn legacy() -> R {{\n{block}}}\n");
+        let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
+        let new = format!("fn compute() -> R {{\n{block}}}\n\nfn creds() {{\n    let k = \"{key}\";\n}}\n");
+        let base: &[(&str, &[u8])] = &[("src/legacy.rs", legacy.as_bytes())];
+        let head: &[(&str, &[u8])] = &[("src/legacy.rs", legacy.as_bytes()), ("src/compute.rs", new.as_bytes())];
+        let (files, q) = t.collect(base, head, false);
+        assert_eq!(files.len(), 1);
+
+        // Complexité : extraits tirés de la nouvelle version, lignes ajoutées
+        // repérées.
+        let compute = q.functions.iter().find(|f| f.name == "compute").unwrap();
+        assert_eq!(compute.code.len(), compute.end - compute.start + 1);
+        assert!(compute.code.iter().all(|l| l.added));
+        assert_eq!(compute.code[0].no, 1);
+
+        // Doublon trouvé dans le reste du dépôt (corpus de la branche), avec
+        // l'extrait de l'autre fichier, non ajouté.
+        assert_eq!(q.duplicates.len(), 1);
+        let d = &q.duplicates[0];
+        assert_eq!(d.here.path, "src/compute.rs");
+        assert!(!d.here.code.is_empty());
+        assert_eq!(d.others[0].path, "src/legacy.rs");
+        assert!(!d.others[0].code.is_empty() && d.others[0].code.iter().all(|l| !l.added));
+
+        // Secret : la ligne marquée de l'extrait est masquée.
+        let f = q.findings.iter().find(|f| f.line == 13).expect("secret détecté");
+        let marked: Vec<_> = f.code.iter().filter(|l| l.mark).collect();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].no, 13);
+        assert!(!marked[0].html.contains(&key), "{}", marked[0].html);
+        assert!(f.code.iter().all(|l| !l.html.contains(&key)));
+    }
+
+    #[test]
+    fn quality_corpus_selection() {
+        let t = TestRepo::new("corpus");
+        let big = "x".repeat(QUALITY_MAX_FILE + 1);
+        let tree = t.tree(&[
+            ("src/a.rs", b"fn a() {}\n"),
+            ("src/b.rs", b"fn b() {}\n"),
+            ("lib/c.rs", b"fn c() {}\n"),
+            ("src/zz/d.rs", b"fn d() {}\n"),
+            ("node_modules/x/e.rs", b"fn e() {}\n"),
+            ("src/target/f.rs", b"fn f() {}\n"),
+            ("src/g.py", b"def g(): pass\n"),
+            ("README.md", b"# doc\n"),
+            ("src/bin.rs", b"\0\x01\x02"),
+            ("src/big.rs", big.as_bytes()),
+        ]);
+        let changed = |path: &str| quality::Changed {
+            path: path.into(),
+            file_index: 0,
+            old_text: None,
+            new_text: None,
+            added: HashSet::new(),
+        };
+        let (out, truncated) = quality_corpus(&t.repo, &tree, &[changed("src/a.rs")]);
+        let paths: Vec<_> = out.iter().map(|s| s.path.as_str()).collect();
+        // Voisins du fichier modifié d'abord, puis ordre alphabétique ; ni le
+        // fichier modifié, ni les répertoires ignorés, ni les autres
+        // langages, ni les fichiers binaires ou trop gros.
+        assert_eq!(paths, vec!["src/b.rs", "lib/c.rs", "src/zz/d.rs"]);
+        assert!(!truncated);
+        assert_eq!(out[0].text, "fn b() {}\n");
+
+        // Deux langages modifiés : les deux sont cherchés.
+        let (out, _) = quality_corpus(&t.repo, &tree, &[changed("src/a.rs"), changed("src/new.py")]);
+        assert!(out.iter().any(|s| s.path == "src/g.py"));
+        // Aucun langage analysé : corpus vide.
+        assert_eq!(quality_corpus(&t.repo, &tree, &[changed("notes.txt")]).0.len(), 0);
+    }
+
+    #[test]
+    fn excerpts_mask_the_marked_line() {
+        let finding = |line: usize, masked: Option<&str>| sast::Finding {
+            anchor: String::new(),
+            legacy_anchor: String::new(),
+            context: String::new(),
+            rule: "r",
+            severity: "high",
+            title: "t",
+            cwe: "CWE-798",
+            path: "a.txt".into(),
+            file_index: 0,
+            line,
+            snippet: String::new(),
+            masked_line: masked.map(str::to_string),
+            notes: vec![],
+            code: vec![],
+        };
+        let text: String = (1..=12).map(|i| format!("line{i} <s>\n")).collect();
+        let sources = HashMap::from([("a.txt".to_string(), (text, HashSet::from([6])))]);
+        let mut q = QualityReport {
+            findings: vec![finding(6, Some("k = \"<…[masked]>\"")), finding(2, None), {
+                let mut f = finding(1, None);
+                f.path = "unknown.txt".into();
+                f
+            }],
+            ..Default::default()
+        };
+        fill_excerpts(&mut q, &sources, &[]);
+
+        let masked = &q.findings[0];
+        let nos: Vec<_> = masked.code.iter().map(|l| l.no).collect();
+        assert_eq!(nos, (2..=10).collect::<Vec<_>>());
+        for l in &masked.code {
+            assert_eq!(l.mark, l.no == 6);
+            assert_eq!(l.added, l.no == 6);
+            let want = if l.no == 6 { "k = &quot;&lt;…[masked]&gt;&quot;".to_string() } else { format!("line{} &lt;s&gt;", l.no) };
+            assert_eq!(l.html, want);
+        }
+
+        // Sans ligne masquée, la ligne marquée garde son texte ; le contexte
+        // est borné au début du fichier.
+        let plain = &q.findings[1];
+        assert_eq!(plain.code.first().map(|l| l.no), Some(1));
+        assert_eq!(plain.code.iter().find(|l| l.mark).map(|l| l.html.as_str()), Some("line2 &lt;s&gt;"));
+        // Fichier inconnu : pas d'extrait.
+        assert!(q.findings[2].code.is_empty());
     }
 
     #[test]

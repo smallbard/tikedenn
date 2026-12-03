@@ -1324,6 +1324,127 @@ mod tests {
         functions(text, lang).into_iter().map(|f| (f.name, f.cognitive)).collect()
     }
 
+    fn toks(text: &str, lang: Lang) -> Vec<(Kind, &str)> {
+        lex(text, lang).into_iter().map(|t| (t.kind, t.text)).collect()
+    }
+
+    use Kind::{Ident as I, Num as N, Punct as P, Str as S};
+
+    #[test]
+    fn lex_rust_raw_strings() {
+        let src = r####"let a = r#"say "hi" // not a comment"#; x"####;
+        assert_eq!(
+            toks(src, Lang::Rust),
+            vec![(I, "let"), (I, "a"), (P, "="), (S, r###"r#"say "hi" // not a comment"#"###), (P, ";"), (I, "x")]
+        );
+        assert_eq!(toks(r#"r"a\" b"#, Lang::Rust), vec![(S, r#"r"a\""#), (I, "b")]);
+        assert_eq!(toks(r#"br"\x" c"#, Lang::Rust), vec![(S, r#"br"\x""#), (I, "c")]);
+        // `"#` ne ferme pas une chaîne à deux `#`.
+        let two = r####"r##"a "# b"## z"####;
+        assert_eq!(toks(two, Lang::Rust), vec![(S, r####"r##"a "# b"##"####), (I, "z")]);
+        // Identifiant brut et identifiants `r` / `br` ordinaires.
+        assert_eq!(toks("r#type", Lang::Rust), vec![(I, "r"), (P, "#"), (I, "type")]);
+        assert_eq!(toks("r + br", Lang::Rust), vec![(I, "r"), (P, "+"), (I, "br")]);
+        // Hors Rust, `r"…"` est un identifiant suivi d'une chaîne.
+        assert_eq!(toks(r#"r"a""#, Lang::Js), vec![(I, "r"), (S, r#""a""#)]);
+        // Chaîne brute sur plusieurs lignes : position du token suivant.
+        let t = lex("r#\"a\n\"b\n\"#\n  end", Lang::Rust);
+        assert_eq!(t.len(), 2);
+        assert_eq!((t[1].text, t[1].line, t[1].col), ("end", 4, 2));
+    }
+
+    #[test]
+    fn lex_rust_lifetimes_and_chars() {
+        assert_eq!(
+            toks("fn f<'a>(x: &'a str) -> &'static str", Lang::Rust),
+            vec![
+                (I, "fn"),
+                (I, "f"),
+                (P, "<"),
+                (P, "'"),
+                (I, "a"),
+                (P, ">"),
+                (P, "("),
+                (I, "x"),
+                (P, ":"),
+                (P, "&"),
+                (P, "'"),
+                (I, "a"),
+                (I, "str"),
+                (P, ")"),
+                (P, "->"),
+                (P, "&"),
+                (P, "'"),
+                (I, "static"),
+                (I, "str"),
+            ]
+        );
+        assert_eq!(toks("'outer: loop", Lang::Rust), vec![(P, "'"), (I, "outer"), (P, ":"), (I, "loop")]);
+        // Caractères : simples, échappés, multi-octets, ponctuation.
+        assert_eq!(
+            toks(r"'a' '\n' '\'' 'é' '{' '\u{1F600}'", Lang::Rust),
+            vec![(S, "'a'"), (S, r"'\n'"), (S, r"'\''"), (S, "'é'"), (S, "'{'"), (S, r"'\u{1F600}'")]
+        );
+        // Un `{` entre apostrophes ne compte pas comme accolade.
+        assert_eq!(functions("fn f() { let c = '{'; }\nfn g() {}\n", Lang::Rust).len(), 2);
+        // Apostrophes isolées ou en fin de texte : pas de débordement.
+        assert_eq!(toks("''", Lang::Rust), vec![(P, "'"), (P, "'")]);
+        assert_eq!(toks("'", Lang::Rust), vec![(P, "'")]);
+        assert_eq!(toks("'é", Lang::Rust), vec![(P, "'"), (I, "é")]);
+    }
+
+    #[test]
+    fn lex_triple_quotes() {
+        let py = "x = \"\"\"doc \"quoted\" 'q'\n# not a comment\n\"\"\"\ny = '''a\n\"\"\" b'''\nz";
+        let t = lex(py, Lang::Python);
+        let got: Vec<_> = t.iter().map(|t| (t.kind, t.text, t.line)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (I, "x", 1),
+                (P, "=", 1),
+                (S, "\"\"\"doc \"quoted\" 'q'\n# not a comment\n\"\"\"", 1),
+                (I, "y", 4),
+                (P, "=", 4),
+                (S, "'''a\n\"\"\" b'''", 4),
+                (I, "z", 6),
+            ]
+        );
+        // Bloc de texte Java : un seul token, commentaires inclus.
+        let java = "String s = \"\"\"\n  // x\n  \"\"\";";
+        assert_eq!(
+            toks(java, Lang::CLike),
+            vec![(I, "String"), (I, "s"), (P, "="), (S, "\"\"\"\n  // x\n  \"\"\""), (P, ";")]
+        );
+        // `'''` n'est triple qu'en Python.
+        assert_eq!(toks("'''", Lang::Js), vec![(S, "''"), (S, "'")]);
+        // Chaîne vide suivie d'autre chose.
+        assert_eq!(toks("\"\" 1", Lang::Python), vec![(S, "\"\""), (N, "1")]);
+    }
+
+    #[test]
+    fn lex_unclosed_strings_and_comments() {
+        // Chaîne d'une ligne non fermée : arrêtée en fin de ligne.
+        let t = lex("a = \"abc\nnext", Lang::Js);
+        let got: Vec<_> = t.iter().map(|t| (t.kind, t.text, t.line)).collect();
+        assert_eq!(got, vec![(I, "a", 1), (P, "=", 1), (S, "\"abc", 1), (I, "next", 2)]);
+        assert_eq!(toks("'abc\nnext", Lang::Python), vec![(S, "'abc"), (I, "next")]);
+        // Chaînes multilignes non fermées : jusqu'à la fin du texte.
+        assert_eq!(toks("x \"abc\nfn f() {}", Lang::Rust), vec![(I, "x"), (S, "\"abc\nfn f() {}")]);
+        assert_eq!(toks("`a\nb", Lang::Js), vec![(S, "`a\nb")]);
+        assert_eq!(toks("s = \"\"\"abc\nd", Lang::Python), vec![(I, "s"), (P, "="), (S, "\"\"\"abc\nd")]);
+        assert_eq!(toks("r#\"abc\"\nd", Lang::Rust), vec![(S, "r#\"abc\"\nd")]);
+        // Antislash final, échappement du guillemet.
+        assert_eq!(toks("\"a\\", Lang::Js), vec![(S, "\"a\\")]);
+        assert_eq!(toks("\"a\\\"b\" c", Lang::Js), vec![(S, "\"a\\\"b\""), (I, "c")]);
+        // Commentaire de bloc non fermé : le reste est ignoré.
+        assert_eq!(toks("a /* b\nc", Lang::CLike), vec![(I, "a")]);
+        // Une fonction après une chaîne non fermée n'est pas vue en Rust (la
+        // chaîne court jusqu'à la fin), mais l'est en JS (arrêt en fin de ligne).
+        assert!(functions("const s = \"x\nfn f() { if a {} }\n", Lang::Rust).is_empty());
+        assert_eq!(functions("const s = \"x\nfunction f() { if (a) {} }\n", Lang::Js).len(), 1);
+    }
+
     #[test]
     fn cognitive_complexity() {
         // Exemple de la spécification SonarSource : sumOfPrimes = 7.

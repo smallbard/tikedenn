@@ -372,7 +372,8 @@ pub fn deploy_and_report(ctx: &Ctx, task: TaskDetail, project: &Project, repo: &
 
 #[cfg(test)]
 mod tests {
-    use super::{check_approved, deploy, PublishFailed};
+    use super::{check_approved, deploy, deploy_and_report, PublishFailed};
+    use tikedenn_common::NO_AGENT;
     use crate::client::Client;
     use crate::config::Config;
     use crate::git::git;
@@ -544,5 +545,127 @@ mod tests {
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), local);
         assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(), "main");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `origin.git` and `clone` in `dir`: `main` and `task/<id>` both changed
+    /// `f` since their common base. Returns the clone and the branch commit.
+    fn conflicting_branch(dir: &Path, id: i64) -> (PathBuf, String) {
+        let (origin, repo) = (dir.join("origin.git"), dir.join("clone"));
+        let branch = format!("task/{id}");
+        std::fs::create_dir_all(dir).unwrap();
+        run(dir, &["init", "--bare", "-q", &origin.to_string_lossy()]);
+        run(dir, &["clone", "-q", &origin.to_string_lossy(), &repo.to_string_lossy()]);
+        run(&repo, &["checkout", "-q", "-B", "main"]);
+        let commit = |content: &str, msg: &str| {
+            std::fs::write(repo.join("f"), content).unwrap();
+            run(&repo, &["commit", "-q", "-a", "-m", msg]);
+        };
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        run(&repo, &["add", "f"]);
+        run(&repo, &["commit", "-q", "-m", "base"]);
+        run(&repo, &["checkout", "-q", "-b", &branch]);
+        commit("task\n", "task change");
+        run(&repo, &["push", "-q", "origin", &branch]);
+        run(&repo, &["checkout", "-q", "main"]);
+        commit("main\n", "landed on main");
+        run(&repo, &["push", "-q", "origin", "main"]);
+        let head = git(&repo, &["rev-parse", &branch]).unwrap();
+        (repo, head)
+    }
+
+    /// Deploys task `id` (in `deploy`, approved at the conflicting commit) with
+    /// the fake agent `script` (`""`: project without agent). Returns the task,
+    /// the clone and the approved commit.
+    fn deploy_conflict(name: &str, id: i64, script: &str) -> (Ctx, TaskDetail, PathBuf, String) {
+        use crate::worker::tests::{fake_server, fake_ctx, task, ME};
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(task(id, "deploy", vec![])));
+        let (ctx, _) = fake_ctx(name, fake_server(state.clone()), script);
+        let (repo, approved) = conflicting_branch(&ctx.cfg.work_dir().join("repo"), id);
+        state.lock().unwrap().approved_sha = approved.clone();
+        let mut project = project(1, "main", "");
+        if script.is_empty() {
+            project.agent = NO_AGENT.into();
+        }
+        let main = git(&repo, &["rev-parse", "origin/main"]).unwrap();
+        let t = state.lock().unwrap().clone();
+        assert_eq!(t.summary.claimed_by.as_deref(), Some(ME));
+        deploy_and_report(&ctx, t, &project, &repo, false, "claude");
+        // Never merged: back to review, the base untouched, no deploy worktree left.
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+        assert_eq!(git(&repo, &["rev-parse", "origin/main"]).unwrap(), main);
+        assert!(!deploy_worktree(&ctx.cfg, &project, id).exists());
+        let t = state.lock().unwrap().clone();
+        assert_eq!(t.summary.status, "review", "{:?}", t.log);
+        assert!(note(&t).contains("Merge conflict between `task/"), "{}", note(&t));
+        assert!(note(&t).contains("Conflicting files: f"), "{}", note(&t));
+        (ctx, t, repo, approved)
+    }
+
+    /// Note of the last move.
+    fn note(t: &TaskDetail) -> String {
+        let last_move = t.log.iter().rposition(|l| l.kind == "move").unwrap();
+        t.log[..last_move].iter().rev().find(|l| l.kind == "comment").map(|l| l.body.clone()).unwrap_or_default()
+    }
+
+    /// The agent rebases onto `origin/main`, keeping both sides of `f`.
+    const REBASE: &str = "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t \
+        GIT_EDITOR=true; git fetch -q origin; git rebase -q origin/main >/dev/null 2>&1; \
+        printf 'main\\ntask\\n' > f && git add f && git rebase --continue >/dev/null";
+
+    fn rebased_on_main(repo: &Path, id: i64) -> bool {
+        let branch = format!("origin/task/{id}");
+        git(repo, &["merge-base", "--is-ancestor", "origin/main", &branch]).is_ok()
+            && git(repo, &["show", &format!("{branch}:f")]).unwrap() == "main\ntask"
+    }
+
+    #[test]
+    fn a_merge_conflict_is_rebased_by_the_agent_and_sent_back_to_review() {
+        let script = format!("{REBASE} && git push -q --force-with-lease origin task/70");
+        let (ctx, t, repo, approved) = deploy_conflict("deploy-rebase", 70, &script);
+        assert!(rebased_on_main(&repo, 70));
+        assert_ne!(git(&repo, &["rev-parse", "origin/task/70"]).unwrap(), approved);
+        let n = note(&t);
+        assert!(n.contains("claude rebased `task/70` on `main` and pushed it") && n.contains("approve again"), "{n}");
+        assert!(t.log.iter().any(|l| l.body.contains("asked claude to rebase `task/70`")), "{:?}", t.log);
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_rebase_left_unpushed_by_the_agent_is_pushed_by_the_worker() {
+        let (ctx, t, repo, _) = deploy_conflict("deploy-rebase-unpushed", 71, REBASE);
+        assert!(rebased_on_main(&repo, 71));
+        assert!(note(&t).contains("claude rebased `task/71` on `main` and pushed it"), "{}", note(&t));
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_rebase_is_aborted_and_reported() {
+        let script = "git fetch -q origin; git -c user.name=t -c user.email=t@t rebase origin/main; exit 1";
+        let (ctx, t, repo, approved) = deploy_conflict("deploy-rebase-unfinished", 72, script);
+        assert_eq!(git(&repo, &["rev-parse", "origin/task/72"]).unwrap(), approved, "nothing pushed");
+        assert!(note(&t).contains("Automatic rebase failed: claude exited") && note(&t).contains("rebase unfinished"), "{}", note(&t));
+        let wt = crate::worker::task_worktree(&ctx.cfg, &project(1, "main", ""), 72);
+        assert!(!super::operation_in_progress(&wt), "the rebase was aborted");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn an_agent_that_does_not_rebase_is_reported() {
+        let (ctx, t, repo, approved) = deploy_conflict("deploy-rebase-none", 73, "echo 'I give up'");
+        assert_eq!(git(&repo, &["rev-parse", "origin/task/73"]).unwrap(), approved);
+        let n = note(&t);
+        assert!(n.contains("Automatic rebase failed") && n.contains("without rebasing `task/73` on `main`"), "{n}");
+        assert!(n.contains("I give up"), "the end of the agent's log is quoted: {n}");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_project_without_agent_gets_no_rebase() {
+        let (ctx, t, repo, approved) = deploy_conflict("deploy-rebase-noagent", 74, "");
+        assert_eq!(git(&repo, &["rev-parse", "origin/task/74"]).unwrap(), approved);
+        assert!(!note(&t).contains("Automatic rebase") && !note(&t).contains("and pushed it"), "{}", note(&t));
+        assert!(!t.log.iter().any(|l| l.body.contains("asked")), "{:?}", t.log);
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 }

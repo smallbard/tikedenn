@@ -312,6 +312,9 @@ pub(crate) enum Outcome {
 const STATUS_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Intervalle de la boucle de surveillance de l'agent.
 const WATCH_TICK: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
+/// Intervalle de renouvellement du bail (au tiers de sa durée).
+const RENEW_EVERY: Duration =
+    if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(CLAIM_TTL_MINUTES as u64 * 60 / 3) };
 
 /// Indication pour lire le journal complet d'un agent, jamais recopié sur le tableau.
 pub fn agent_log_hint(id: i64) -> String {
@@ -471,7 +474,6 @@ fn build_agent_env(ctx: &Ctx, id: i64, wt: &Path, command: &mut Command) -> Resu
 /// de la tâche et renouvellement du bail.
 fn watch_agent(ctx: &Ctx, child: &mut std::process::Child, id: i64, status: &str, baseline: i64) -> Outcome {
     let timeout = Duration::from_secs(ctx.cfg.worker.agent_timeout_minutes * 60);
-    let renew_every = Duration::from_secs(CLAIM_TTL_MINUTES as u64 * 60 / 3);
     let (start, mut last_renew, mut renewing) = (Instant::now(), Instant::now(), true);
     let mut last_check = Instant::now();
     loop {
@@ -503,7 +505,7 @@ fn watch_agent(ctx: &Ctx, child: &mut std::process::Child, id: i64, status: &str
                 return Outcome::Stopped(reason);
             }
         }
-        if renewing && last_renew.elapsed() > renew_every {
+        if renewing && last_renew.elapsed() > RENEW_EVERY {
             last_renew = Instant::now();
             let (keep_renewing, stop) = renew_or_detect_loss(ctx, id, status, baseline);
             renewing = keep_renewing;
@@ -1447,7 +1449,7 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1506,13 +1508,13 @@ mod tests {
     use std::net::TcpListener;
     use tikedenn_common::api::{LogEntry, TaskSummary};
 
-    const ME: &str = "olivier/claude";
+    pub(crate) const ME: &str = "olivier/claude";
 
-    fn entry(id: i64, author: &str, kind: &str, body: &str) -> LogEntry {
+    pub(crate) fn entry(id: i64, author: &str, kind: &str, body: &str) -> LogEntry {
         LogEntry { id, author: author.into(), agent: None, kind: kind.into(), body: body.into(), created_at: String::new() }
     }
 
-    fn task(id: i64, status: &str, log: Vec<LogEntry>) -> TaskDetail {
+    pub(crate) fn task(id: i64, status: &str, log: Vec<LogEntry>) -> TaskDetail {
         TaskDetail {
             summary: TaskSummary {
                 id,
@@ -1540,11 +1542,37 @@ mod tests {
         }
     }
 
-    /// Serveur Tikedenn factice pour une tâche : fiche, renouvellement du
-    /// bail (refusé hors de `progress` ou si un autre la détient), commentaires.
-    fn fake_server(state: Arc<Mutex<TaskDetail>>) -> String {
+    /// Serveur Tikedenn factice pour une tâche (voir `fake_board`).
+    pub(crate) fn fake_server(state: Arc<Mutex<TaskDetail>>) -> String {
+        fake_board(vec![state]).url
+    }
+
+    pub(crate) struct FakeBoard {
+        pub url: String,
+        /// Demandes de renouvellement du bail reçues.
+        pub claims: Arc<AtomicUsize>,
+    }
+
+    /// État qui fait répondre 404 au serveur factice (tâche supprimée).
+    pub(crate) const DELETED: &str = "deleted";
+
+    /// Numéro de tâche d'un chemin `/…/tasks/<id>/…`.
+    fn path_task_id(path: &str) -> Option<i64> {
+        let mut parts = path.split('/');
+        parts.by_ref().find(|p| *p == "tasks")?;
+        parts.next()?.parse().ok()
+    }
+
+    /// Serveur Tikedenn factice : fiches des tâches (404 pour une tâche
+    /// inconnue ou dans l'état `DELETED`), renouvellement du bail (refusé si
+    /// la tâche n'est plus dans l'état attendu ou si un autre la détient),
+    /// commentaires, déplacements (la note est ajoutée au journal avant le
+    /// déplacement).
+    pub(crate) fn fake_board(tasks: Vec<Arc<Mutex<TaskDetail>>>) -> FakeBoard {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let claims = Arc::new(AtomicUsize::new(0));
+        let counter = claims.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1566,35 +1594,49 @@ mod tests {
                 }
                 let mut body = vec![0; len];
                 let _ = reader.read_exact(&mut body);
-                let mut t = state.lock().unwrap();
-                let (code, out) = if method == "POST" && path.ends_with("/claim") {
-                    if t.summary.status == "progress" && t.summary.claimed_by.as_deref() == Some(ME) {
-                        (200, serde_json::to_string(&*t).unwrap())
-                    } else {
-                        (409, r#"{"error":"The task is no longer in progress."}"#.to_string())
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let state = path_task_id(&path)
+                    .and_then(|id| tasks.iter().find(|t| t.lock().unwrap().summary.id == id))
+                    .filter(|t| t.lock().unwrap().summary.status != DELETED);
+                let not_found = (404, r#"{"error":"not found"}"#.to_string());
+                let (code, out) = match state {
+                    None => not_found,
+                    Some(state) => {
+                        let mut t = state.lock().unwrap();
+                        if method == "POST" && path.ends_with("/claim") {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let expected = v["status"].as_str().unwrap_or("progress");
+                            if t.summary.status == expected && t.summary.claimed_by.as_deref() == Some(ME) {
+                                (200, serde_json::to_string(&*t).unwrap())
+                            } else {
+                                (409, r#"{"error":"The task is no longer in progress."}"#.to_string())
+                            }
+                        } else if method == "POST" && path.ends_with("/comments") {
+                            let next = last_log_id(&t) + 1;
+                            let text = v["body"].as_str().map(String::from).unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+                            t.log.push(entry(next, ME, "comment", &text));
+                            (200, "{}".to_string())
+                        } else if method == "POST" && (path.ends_with("/release") || path.ends_with("/move")) {
+                            let to = v["status"].as_str().unwrap_or("todo").to_string();
+                            if let Some(note) = v["note"].as_str() {
+                                let next = last_log_id(&t) + 1;
+                                t.log.push(entry(next, ME, "comment", note));
+                            }
+                            let next = last_log_id(&t) + 1;
+                            let body = format!("{} → {to}", t.summary.status);
+                            t.log.push(entry(next, ME, "move", &body));
+                            if path.ends_with("/release") {
+                                t.summary.claimed_by = None;
+                            }
+                            t.summary.status = to;
+                            (200, serde_json::to_string(&*t).unwrap())
+                        } else if method == "GET" {
+                            (200, serde_json::to_string(&*t).unwrap())
+                        } else {
+                            not_found
+                        }
                     }
-                } else if method == "POST" && path.ends_with("/comments") {
-                    let next = last_log_id(&t) + 1;
-                    let text = String::from_utf8_lossy(&body).into_owned();
-                    t.log.push(entry(next, ME, "comment", &text));
-                    (200, "{}".to_string())
-                } else if method == "POST" && (path.ends_with("/release") || path.ends_with("/move")) {
-                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                    let to = v["status"].as_str().unwrap_or("todo").to_string();
-                    let next = last_log_id(&t) + 1;
-                    let body = format!("{} → {to}", t.summary.status);
-                    t.log.push(entry(next, ME, "move", &body));
-                    if path.ends_with("/release") {
-                        t.summary.claimed_by = None;
-                    }
-                    t.summary.status = to;
-                    (200, serde_json::to_string(&*t).unwrap())
-                } else if method == "GET" {
-                    (200, serde_json::to_string(&*t).unwrap())
-                } else {
-                    (404, r#"{"error":"not found"}"#.to_string())
                 };
-                drop(t);
                 let mut stream = stream;
                 let _ = write!(
                     stream,
@@ -1603,11 +1645,11 @@ mod tests {
                 );
             }
         });
-        url
+        FakeBoard { url, claims }
     }
 
     /// Contexte de worker relié au serveur factice, l'agent étant `script` (sh).
-    fn fake_ctx(name: &str, url: String, script: &str) -> (Ctx, PathBuf) {
+    pub(crate) fn fake_ctx(name: &str, url: String, script: &str) -> (Ctx, PathBuf) {
         let dir = std::env::temp_dir().join(format!("tkd-worker-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let wt = dir.join("worktree");
@@ -1619,7 +1661,7 @@ mod tests {
         (Ctx::new(cfg, client, ME.into()), wt)
     }
 
-    fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    pub(crate) fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
         while !cond() {
             assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
@@ -1983,5 +2025,246 @@ mod tests {
         // Déjà à jour : rien à faire.
         assert_eq!(prepare_worktree(&repo, &wt, branch, "main").unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    pub(crate) fn project(default_branch: &str) -> Project {
+        Project {
+            id: 1,
+            name: "p".into(),
+            git_repo: String::new(),
+            default_branch: default_branch.into(),
+            publish_name: String::new(),
+            agent: String::new(),
+        }
+    }
+
+    /// `git` avec une identité de test ; panique en cas d'échec.
+    pub(crate) fn g(cwd: &Path, args: &[&str]) -> String {
+        let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@t"];
+        all.extend_from_slice(args);
+        git(cwd, &all).unwrap()
+    }
+
+    fn moves(t: &TaskDetail) -> Vec<&str> {
+        t.log.iter().filter(|l| l.kind == "move").map(|l| l.body.as_str()).collect()
+    }
+
+    #[test]
+    fn the_agent_is_stopped_when_someone_else_takes_the_task_and_nothing_moves() {
+        let state = Arc::new(Mutex::new(task(52, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let board = fake_board(vec![state.clone()]);
+        let (ctx, _) = fake_ctx("lost", board.url, "echo working; exec sleep 60");
+        let repo = repo_with_pushed_branch(&ctx.cfg.work_dir().join("repo"), "task/52");
+        let t = state.lock().unwrap().clone();
+        let (ctx2, repo2) = (ctx.clone(), repo.clone());
+        let run = thread::spawn(move || run_task(&ctx2, "claude", t, project("main"), repo2, false));
+        wait_for("the agent to start", || state.lock().unwrap().log.iter().any(|l| l.body.contains("Worker started")));
+        wait_for("a lease renewal", || board.claims.load(Ordering::SeqCst) > 0);
+        // Un humain reprend la tâche (bail expiré, réservé à son nom) : le
+        // renouvellement suivant est refusé.
+        let asked = Instant::now();
+        state.lock().unwrap().summary.claimed_by = Some("bob/claude".into());
+        run.join().unwrap().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        let t = state.lock().unwrap().clone();
+        // Ni déplacement ni filet de sécurité : la tâche appartient à bob.
+        assert_eq!(t.summary.status, "progress");
+        assert_eq!(t.summary.claimed_by.as_deref(), Some("bob/claude"));
+        assert_eq!(moves(&t), ["todo → progress"], "{:?}", t.log);
+        assert!(!t.log.iter().any(|l| l.body.contains("without submitting")), "{:?}", t.log);
+        // Perte du bail, pas arrêt sur déplacement (qui le signalerait).
+        assert!(!t.log.iter().any(|l| l.body.contains("The worker stopped")), "{:?}", t.log);
+        assert!(task_worktree(&ctx.cfg, &project("main"), 52).join(".git").exists(), "the worktree is kept");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_submitted_task_stops_the_lease_renewal_but_not_the_agent() {
+        let state = Arc::new(Mutex::new(task(53, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let board = fake_board(vec![state.clone()]);
+        let (ctx, wt) = fake_ctx("submitted", board.url, "sleep 3; touch finished");
+        let (ctx2, wt2) = (ctx.clone(), wt.clone());
+        let run = thread::spawn(move || run_agent(&ctx2, "claude", 53, &wt2, "do it", "progress", "Worker started claude"));
+        wait_for("the agent to start", || state.lock().unwrap().log.iter().any(|l| l.body.contains("Worker started")));
+        // `tkd submit` : en revue, prise en charge libérée.
+        {
+            let mut t = state.lock().unwrap();
+            let n = last_log_id(&t);
+            t.log.push(entry(n + 1, ME, "move", "progress → review"));
+            t.summary.status = "review".into();
+            t.summary.claimed_by = None;
+        }
+        let claims = board.claims.load(Ordering::SeqCst);
+        let (outcome, _, _) = run.join().unwrap().unwrap();
+        assert!(matches!(outcome, Outcome::Exited(s) if s.success()));
+        assert!(wt.join("finished").exists(), "the agent ran to its end");
+        // Un seul renouvellement refusé, puis plus aucun.
+        assert!(board.claims.load(Ordering::SeqCst) <= claims + 1, "renewals went on after the submission");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn the_agent_stops_when_the_task_is_deleted() {
+        let state = Arc::new(Mutex::new(task(54, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, wt) = fake_ctx("deleted", fake_server(state.clone()), "exec sleep 60");
+        let (ctx2, wt2) = (ctx.clone(), wt.clone());
+        let run = thread::spawn(move || run_agent(&ctx2, "claude", 54, &wt2, "do it", "progress", "Worker started claude"));
+        wait_for("the agent to start", || state.lock().unwrap().log.iter().any(|l| l.body.contains("Worker started")));
+        state.lock().unwrap().summary.status = DELETED.into();
+        let asked = Instant::now();
+        let (outcome, _, _) = run.join().unwrap().unwrap();
+        match outcome {
+            Outcome::Stopped(reason) => assert!(reason.contains("deleted"), "{reason}"),
+            _ => panic!("the agent should have been stopped"),
+        }
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        assert!(wt.exists(), "the worktree is kept");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn new_worktrees_start_from_the_task_branch_or_else_the_base() {
+        let dir = std::env::temp_dir().join(format!("tkd-worker-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = repo_with_pushed_branch(&dir, "task/55");
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+        // Branche absente du remote : depuis origin/main (pas le main local, en avance).
+        let fresh = dir.join("wt-56");
+        assert_eq!(prepare_worktree(&repo, &fresh, "task/56", "main").unwrap(), None);
+        assert_eq!(git::current_branch(&fresh).as_deref(), Some("task/56"));
+        assert_eq!(git(&fresh, &["rev-parse", "HEAD"]).unwrap(), git(&repo, &["rev-parse", "origin/main"]).unwrap());
+        // Branche déjà poussée : depuis origin/<branche>.
+        let pushed = dir.join("wt-55");
+        assert_eq!(prepare_worktree(&repo, &pushed, "task/55", "main").unwrap(), None);
+        assert_eq!(git(&pushed, &["rev-parse", "HEAD"]).unwrap(), git(&repo, &["rev-parse", "origin/task/55"]).unwrap());
+        // Le dépôt de l'utilisateur n'a pas bougé.
+        assert_eq!(git::current_branch(&repo).as_deref(), Some("main"));
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "main"]).unwrap(), "local only");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_worktree_is_reused_and_fast_forwarded() {
+        let dir = std::env::temp_dir().join(format!("tkd-worker-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = repo_with_pushed_branch(&dir, "task/57");
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+        let wt = dir.join("wt-57");
+        prepare_worktree(&repo, &wt, "task/57", "main").unwrap();
+        std::fs::write(wt.join("wip.txt"), "wip").unwrap();
+        // Un commit poussé entre-temps sur la branche (par un humain).
+        let other = dir.join("other");
+        g(&dir, &["clone", "-q", &dir.join("origin.git").to_string_lossy(), &other.to_string_lossy()]);
+        g(&other, &["checkout", "-q", "task/57"]);
+        g(&other, &["commit", "-q", "--allow-empty", "-m", "pushed by a human"]);
+        g(&other, &["push", "-q", "origin", "task/57"]);
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+        assert_eq!(prepare_worktree(&repo, &wt, "task/57", "main").unwrap(), None);
+        assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).unwrap(), "pushed by a human");
+        assert_eq!(std::fs::read_to_string(wt.join("wip.txt")).unwrap(), "wip", "uncommitted work is kept");
+        // Branche jamais poussée : le worktree est repris tel quel.
+        let local = dir.join("wt-58");
+        prepare_worktree(&repo, &local, "task/58", "main").unwrap();
+        g(&local, &["commit", "-q", "--allow-empty", "-m", "local work"]);
+        assert_eq!(prepare_worktree(&repo, &local, "task/58", "main").unwrap(), None);
+        assert_eq!(git(&local, &["log", "-1", "--format=%s"]).unwrap(), "local work");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn leftover_commits_are_pushed_to_the_task_branch_only() {
+        let dir = std::env::temp_dir().join(format!("tkd-worker-leftovers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = repo_with_pushed_branch(&dir, "task/59");
+        git(&repo, &["fetch", "-q", "origin"]).unwrap();
+        let origin_main = git(&repo, &["rev-parse", "origin/main"]).unwrap();
+        let remote = |branch: &str| git(&dir.join("origin.git"), &["rev-parse", "--verify", "--quiet", branch]).ok();
+        // Nouvelle branche : rien à pousser tant qu'elle égale la base.
+        let fresh = dir.join("wt-60");
+        prepare_worktree(&repo, &fresh, "task/60", "main").unwrap();
+        assert!(!push_leftovers(&fresh, "task/60", "main").unwrap());
+        assert_eq!(remote("task/60"), None);
+        g(&fresh, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+        assert!(push_leftovers(&fresh, "task/60", "main").unwrap());
+        assert_eq!(remote("task/60"), Some(git(&fresh, &["rev-parse", "HEAD"]).unwrap()));
+        assert!(!push_leftovers(&fresh, "task/60", "main").unwrap(), "already pushed");
+        // Branche déjà poussée : seuls les commits en avance du remote comptent.
+        let pushed = dir.join("wt-59");
+        prepare_worktree(&repo, &pushed, "task/59", "main").unwrap();
+        assert!(!push_leftovers(&pushed, "task/59", "main").unwrap());
+        g(&pushed, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        assert!(push_leftovers(&pushed, "task/59", "main").unwrap());
+        assert_eq!(remote("task/59"), Some(git(&pushed, &["rev-parse", "HEAD"]).unwrap()));
+        // Jamais sur la base.
+        assert_eq!(remote("main"), Some(origin_main));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_run_resumes_in_the_same_worktree() {
+        // Premier passage : changement non commité ; second : l'agent le retrouve.
+        let script = "if [ -f wip.txt ]; then touch seen; else echo wip > wip.txt; fi; exit 1";
+        let state = Arc::new(Mutex::new(task(61, "progress", vec![entry(1, ME, "move", "todo → progress")])));
+        let (ctx, _) = fake_ctx("resume", fake_server(state.clone()), script);
+        let repo = repo_with_pushed_branch(&ctx.cfg.work_dir().join("repo"), "task/61");
+        let t = state.lock().unwrap().clone();
+        run_task(&ctx, "claude", t, project("main"), repo.clone(), false).unwrap();
+        {
+            let t = state.lock().unwrap();
+            // Travail produit (non commité) : relu en revue, pas d'échec immédiat.
+            assert_eq!(t.summary.status, "review", "{:?}", t.log);
+            assert!(t.log.iter().any(|l| l.body.contains("Uncommitted changes remain")), "{:?}", t.log);
+        }
+        assert!(ctx.paused_for().is_none());
+        // Changements demandés : de nouveau en cours, à nous.
+        {
+            let mut t = state.lock().unwrap();
+            let n = last_log_id(&t);
+            t.log.push(entry(n + 1, "admin", "move", "review → todo"));
+            t.log.push(entry(n + 2, ME, "move", "todo → progress"));
+            t.summary.status = "progress".into();
+        }
+        let t = state.lock().unwrap().clone();
+        run_task(&ctx, "claude", t, project("main"), repo, false).unwrap();
+        let wt = task_worktree(&ctx.cfg, &project("main"), 61);
+        assert!(wt.join("seen").exists(), "the second agent ran in the same worktree");
+        let t = state.lock().unwrap().clone();
+        assert!(t.log.iter().any(|l| l.body.contains("Worker resumed claude")), "{:?}", t.log);
+        assert_eq!(t.summary.status, "review");
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
+    }
+
+    #[test]
+    fn worktrees_of_finished_or_deleted_tasks_are_collected() {
+        let done = |id, branch: &str| {
+            let mut t = task(id, "done", vec![]);
+            t.summary.branch = branch.into();
+            Arc::new(Mutex::new(t))
+        };
+        // #62 terminée, #63 en cours, #64 terminée mais encore traitée par ce
+        // worker, #65 terminée avec la base pour branche ; #66 supprimée.
+        let tasks = vec![done(62, "task/62"), Arc::new(Mutex::new(task(63, "progress", vec![]))), done(64, "task/64"), done(65, "main")];
+        let (ctx, _) = fake_ctx("gc", fake_board(tasks).url, "true");
+        let (repo, _) = repo_with_unpushed_main(&ctx.cfg.work_dir().join("repo"));
+        git(&repo, &["checkout", "-q", "-b", "elsewhere"]).unwrap();
+        let wt = |id| task_worktree(&ctx.cfg, &project("main"), id);
+        for id in [62, 63, 64, 65, 66] {
+            git(&repo, &["worktree", "add", "-q", "-b", &format!("task/{id}"), &wt(id).to_string_lossy(), "origin/main"]).unwrap();
+        }
+        let branch_exists = |b: &str| git::git_ok(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]);
+        let main = git(&repo, &["rev-parse", "main"]).unwrap();
+        let mut stuck = std::collections::HashSet::new();
+        gc_worktrees(&ctx, &[(project("main"), repo.clone())], &[64], &mut stuck);
+        assert!(!wt(62).exists() && !branch_exists("task/62"), "finished task: worktree and branch removed");
+        assert!(wt(63).exists() && branch_exists("task/63"), "task in progress: kept");
+        assert!(wt(64).exists() && branch_exists("task/64"), "task still handled by this worker: kept");
+        assert!(!wt(65).exists());
+        assert_eq!(git(&repo, &["rev-parse", "main"]).unwrap(), main, "the base branch is never deleted");
+        // Tâche supprimée : worktree retiré, branche inconnue donc gardée.
+        assert!(!wt(66).exists() && branch_exists("task/66"));
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert_eq!(list.matches("worktree ").count(), 3, "{list}");
+        assert!(stuck.is_empty());
+        std::fs::remove_dir_all(ctx.cfg.work_dir()).unwrap();
     }
 }

@@ -366,7 +366,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             let me = Client::new(&cfg)?.me().context("The site refused this token")?;
             let path = cfg.save()?;
-            println!("Logged in as {}/{} ({}) — saved to {}", me.username, me.token, me.scope, path.display());
+            println!("Logged in as {} ({}) — saved to {}", me.claimer(), me.scope, path.display());
         }
         Cmd::InstallSkill => install_skill()?,
         Cmd::Logs { id, follow, deploy } => logs::run(&cfg, id, follow, deploy)?,
@@ -385,66 +385,13 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
             if json {
                 print_json(&me)?;
             } else {
-                println!("{}/{} ({}) on {}", me.username, me.token, me.scope, cfg.url);
+                println!("{} ({}) on {}", me.claimer(), me.scope, cfg.url);
             }
         }
-        Cmd::Projects => {
-            let projects = client.projects(None)?;
-            if json {
-                return print_json(&projects);
-            }
-            for p in projects {
-                let local = git::find_local_repo(cfg, &p)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "no local clone".into());
-                let publish = if p.publish_name.is_empty() { "-".into() } else { format!("publish {}", p.publish_name) };
-                let agent = match p.agent.as_str() {
-                    "" => "default agent",
-                    "none" => "humans only",
-                    a => a,
-                };
-                println!("{:<4} {:<20} {}  [{local}] [{publish}] [{agent}]", p.id, p.name, p.git_repo);
-            }
-        }
-        Cmd::List { status, project, all } => {
-            let project = match (project, all) {
-                (Some(p), _) => Some(p),
-                (None, false) => current_project(client).map(|p| p.name),
-                (None, true) => None,
-            };
-            let tasks = client.tasks(status.as_deref(), project.as_deref())?;
-            if json {
-                return print_json(&tasks);
-            }
-            if tasks.is_empty() {
-                println!("No task.");
-            }
-            for t in &tasks {
-                println!("{}", render::task_line(t));
-            }
-        }
+        Cmd::Projects => list_projects(cfg, client, json)?,
+        Cmd::List { status, project, all } => list_tasks(client, json, status, project, all)?,
         Cmd::Show { id } => print_task(json, &client.task(id)?)?,
-        Cmd::Next { project, all, ttl } => {
-            let projects = if !project.is_empty() || all {
-                project
-            } else {
-                current_project(client).map(|p| vec![p.name]).unwrap_or_default()
-            };
-            let req = ClaimNext { projects, status: Some("todo".into()), ttl_minutes: ttl };
-            match client.claim_next(&req)? {
-                client::Next::Task(t) => print_task(json, &t)?,
-                none => {
-                    if json {
-                        println!("null");
-                    } else if matches!(none, client::Next::Suspended) {
-                        eprintln!("No task: agents are suspended from the board (they finish their current tasks but take no new ones).");
-                    } else {
-                        eprintln!("No task available.");
-                    }
-                    std::process::exit(2);
-                }
-            }
-        }
+        Cmd::Next { project, all, ttl } => next_task(client, json, project, all, ttl)?,
         Cmd::Claim { id, ttl } => print_task(json, &client.claim(id, ttl, None)?)?,
         Cmd::Release { id, message: m, keep_state } => {
             let note = m.as_deref().map(message).transpose()?;
@@ -481,6 +428,15 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
             let t = client.set_branch(id, &name)?;
             println!("Task #{id} branch: {}", t.summary.branch);
         }
+        cmd => run_edit(cmd, cfg, client, json)?,
+    }
+    Ok(())
+}
+
+/// Commandes de `run_api` qui créent ou modifient des tâches, échangent des
+/// fichiers ou lancent le worker.
+fn run_edit(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
+    match cmd {
         Cmd::Create { title, description, acceptance, project, priority, depends_on } => {
             let project = project.or_else(|| current_project(client).map(|p| p.name));
             let c = CreateTask {
@@ -522,32 +478,8 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
             client.attach(id, &name, "application/octet-stream", &data)?;
             println!("Attached {name} to #{id}.");
         }
-        Cmd::Download { file_id, output } => {
-            let data = client.download(file_id)?;
-            match output {
-                Some(path) => {
-                    std::fs::write(&path, data)?;
-                    println!("Saved {}", path.display());
-                }
-                None => {
-                    use std::io::Write;
-                    std::io::stdout().write_all(&data)?;
-                }
-            }
-        }
-        Cmd::Deploy { id, dry_run } => {
-            let me = client.me()?;
-            let task = client.task(id)?;
-            if task.summary.status != "deploy" {
-                bail!("Task #{id} is in {}: only approved tasks (deploy) can be deployed.", task.summary.status);
-            }
-            let project = task.repo.clone().context("The task has no project.")?;
-            let repo = git::find_local_repo(cfg, &project)
-                .with_context(|| format!("No local clone of project {}.", project.name))?;
-            let task = client.claim(id, Some(120), Some("deploy"))?;
-            let ctx = worker::Ctx::new(cfg.clone(), client.clone(), format!("{}/{}", me.username, me.token));
-            deploy::deploy_and_report(&ctx, task, &project, &repo, dry_run, &cfg.worker.agent);
-        }
+        Cmd::Download { file_id, output } => download(client, file_id, output)?,
+        Cmd::Deploy { id, dry_run } => deploy_task(cfg, client, id, dry_run)?,
         Cmd::Worker { agent, max_parallel, poll, project, no_deploy, deploy_only, once } => {
             let opts = worker::WorkerOpts {
                 agent: agent.unwrap_or_else(|| cfg.worker.agent.clone()),
@@ -560,7 +492,102 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
             };
             worker::run(cfg.clone(), opts)?;
         }
-        Cmd::Login { .. } | Cmd::InstallSkill | Cmd::Logs { .. } => unreachable!(),
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Fichier joint `file_id`, écrit dans `output` ou sur la sortie standard.
+fn download(client: &Client, file_id: i64, output: Option<PathBuf>) -> Result<()> {
+    let data = client.download(file_id)?;
+    match output {
+        Some(path) => {
+            std::fs::write(&path, data)?;
+            println!("Saved {}", path.display());
+        }
+        None => {
+            use std::io::Write;
+            std::io::stdout().write_all(&data)?;
+        }
+    }
+    Ok(())
+}
+
+/// `tkd deploy` : déploie à la main une tâche approuvée.
+fn deploy_task(cfg: &Config, client: &Client, id: i64, dry_run: bool) -> Result<()> {
+    let me = client.me()?;
+    let task = client.task(id)?;
+    if task.summary.status != "deploy" {
+        bail!("Task #{id} is in {}: only approved tasks (deploy) can be deployed.", task.summary.status);
+    }
+    let project = task.repo.clone().context("The task has no project.")?;
+    let repo = git::find_local_repo(cfg, &project)
+        .with_context(|| format!("No local clone of project {}.", project.name))?;
+    let task = client.claim(id, Some(120), Some("deploy"))?;
+    let ctx = worker::Ctx::new(cfg.clone(), client.clone(), me.claimer());
+    deploy::deploy_and_report(&ctx, task, &project, &repo, dry_run, &cfg.worker.agent);
+    Ok(())
+}
+
+fn list_projects(cfg: &Config, client: &Client, json: bool) -> Result<()> {
+    let projects = client.projects(None)?;
+    if json {
+        return print_json(&projects);
+    }
+    for p in projects {
+        let local = git::find_local_repo(cfg, &p)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "no local clone".into());
+        let publish = if p.publish_name.is_empty() { "-".into() } else { format!("publish {}", p.publish_name) };
+        let agent = match p.agent.as_str() {
+            "" => "default agent",
+            "none" => "humans only",
+            a => a,
+        };
+        println!("{:<4} {:<20} {}  [{local}] [{publish}] [{agent}]", p.id, p.name, p.git_repo);
+    }
+    Ok(())
+}
+
+fn list_tasks(client: &Client, json: bool, status: Option<String>, project: Option<String>, all: bool) -> Result<()> {
+    let project = match (project, all) {
+        (Some(p), _) => Some(p),
+        (None, false) => current_project(client).map(|p| p.name),
+        (None, true) => None,
+    };
+    let tasks = client.tasks(status.as_deref(), project.as_deref())?;
+    if json {
+        return print_json(&tasks);
+    }
+    if tasks.is_empty() {
+        println!("No task.");
+    }
+    for t in &tasks {
+        println!("{}", render::task_line(t));
+    }
+    Ok(())
+}
+
+/// `tkd next` : prend la prochaine tâche ; code de sortie 2 s'il n'y en a pas.
+fn next_task(client: &Client, json: bool, project: Vec<String>, all: bool, ttl: Option<i64>) -> Result<()> {
+    let projects = if !project.is_empty() || all {
+        project
+    } else {
+        current_project(client).map(|p| vec![p.name]).unwrap_or_default()
+    };
+    let req = ClaimNext { projects, status: Some("todo".into()), ttl_minutes: ttl };
+    match client.claim_next(&req)? {
+        client::Next::Task(t) => print_task(json, &t)?,
+        none => {
+            if json {
+                println!("null");
+            } else if matches!(none, client::Next::Suspended) {
+                eprintln!("No task: agents are suspended from the board (they finish their current tasks but take no new ones).");
+            } else {
+                eprintln!("No task available.");
+            }
+            std::process::exit(2);
+        }
     }
     Ok(())
 }

@@ -7,7 +7,9 @@
 //!   brouillons ne transmettent pas leur priorité (ils ne sont pas prêts).
 //! - **Plan de la colonne todo** : d'abord les
 //!   tâches prêtes (dépendances terminées), dans l'ordre où les agents les
-//!   prendront (priorité effective, puis la plus ancienne) ; puis celles qui
+//!   prendront (priorité effective, puis la plus ancienne par création,
+//!   c.-à-d. le plus petit id — une tâche revenue en todo garde son rang) ;
+//!   puis celles qui
 //!   attendent, triées topologiquement : une tâche vient toujours après ses
 //!   dépendances.
 
@@ -131,7 +133,8 @@ impl Graph {
 }
 
 /// Trie des tâches candidates (ids) dans l'ordre où un agent doit les
-/// prendre : priorité effective décroissante, puis la plus ancienne.
+/// prendre : priorité effective décroissante, puis la plus ancienne par
+/// création (plus petit id ; pas l'arrivée en todo).
 pub fn sort_for_agents(conn: &Connection, ids: &mut [i64]) -> rusqlite::Result<()> {
     let eff = Graph::load(conn)?.effective();
     let prio = |id: &i64| eff.get(id).map_or(0, |e| e.priority);

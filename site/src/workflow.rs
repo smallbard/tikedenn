@@ -635,10 +635,20 @@ fn release_tx(conn: &Connection, actor: &Actor, id: i64, to: Option<&str>, note:
     Ok(())
 }
 
-/// Prend en charge la prochaine tâche disponible : la plus prioritaire puis
-/// la plus ancienne, non bloquée, sans prise en charge active. `status` :
-/// « todo » (y compris les tâches en cours abandonnées par un agent dont le
-/// bail a expiré) ou « deploy ». `projects` vide = tous les projets.
+/// Prend en charge la prochaine tâche disponible, non bloquée, sans prise en
+/// charge active. `status` : « todo » (y compris les tâches en cours
+/// abandonnées par un agent dont le bail a expiré) ou « deploy ». `projects`
+/// vide = tous les projets.
+///
+/// Ordre :
+/// - **todo** : celui de [`crate::order::sort_for_agents`], le même que la
+///   colonne todo du tableau : priorité effective (héritée des tâches qui
+///   attendent) décroissante, puis la plus ancienne par **création** (plus
+///   petit id), pas par arrivée en todo. Une tâche renvoyée par
+///   request-changes garde donc son rang : on termine le travail commencé
+///   avant d'en entamer un nouveau de même priorité.
+/// - **deploy** : priorité propre décroissante, puis ordre d'approbation
+///   (passage en deploy, [`STATE_SEQ_SQL`]).
 pub fn claim_next(
     conn: &Connection,
     actor: &Actor,
@@ -662,16 +672,19 @@ pub fn claim_next(
         let ids: Vec<String> = projects.iter().map(i64::to_string).collect();
         format!("AND t.project_id IN ({})", ids.join(","))
     };
-    // Déploiements : dans l'ordre d'approbation (passage en deploy) à
-    // priorité égale. Travail : ordre de `order::sort_for_agents` (priorité
-    // héritée des tâches qui attendent, puis la plus ancienne).
+    // Travail : trié ensuite par `order::sort_for_agents` (voir plus haut).
+    let order = if status == "deploy" {
+        format!("t.priority DESC, {STATE_SEQ_SQL}, t.id")
+    } else {
+        "t.id".to_string()
+    };
     let sql = format!(
         "SELECT t.id FROM tasks t
          WHERE {status_cond} {project_cond} AND NOT {CLAIM_ACTIVE_SQL}
            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = t.project_id AND p.agent = '{NO_AGENT}')
            AND NOT EXISTS (SELECT 1 FROM task_deps d JOIN tasks o ON o.id = d.depends_on
                            WHERE d.task_id = t.id AND o.status != 'done')
-         ORDER BY t.priority DESC, {STATE_SEQ_SQL}, t.id"
+         ORDER BY {order}"
     );
     let mut ids: Vec<i64> = conn.prepare(&sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     if status == "todo" {
@@ -801,6 +814,22 @@ mod tests {
         // Un humain garde la main.
         move_task(&conn, &Actor::Human(user()), 2, "progress", None).unwrap();
         assert_eq!(status(&conn, 2), "progress");
+    }
+
+    #[test]
+    fn claim_next_keeps_rank_of_task_sent_back_by_request_changes() {
+        let conn = setup();
+        let h = Actor::Human(user());
+        // 1 (low) passe en revue puis revient en todo après une nouvelle tâche
+        // 4 de même priorité : à priorité égale, la plus ancienne par création.
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = 1", []).unwrap();
+        conn.execute("INSERT INTO tasks (user_id, title, status, priority) VALUES (1, 'new low', 'todo', 0)", [])
+            .unwrap();
+        request_changes(&conn, &h, 1, "fix it").unwrap();
+        let a = agent("claude");
+        assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(2));
+        assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(1));
+        assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(4));
     }
 
     #[test]

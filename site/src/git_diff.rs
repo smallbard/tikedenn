@@ -120,6 +120,10 @@ struct Colored {
     new: Vec<String>,
 }
 
+/// Résultat de [`patch_lines`] : lignes affichées, lignes ajoutées (numéro,
+/// texte), nombre de lignes supprimées.
+type PatchLines = (Vec<DiffLine>, Vec<(usize, String)>, usize);
+
 /// Lignes d'un patch texte, lignes ajoutées (numéro dans la nouvelle
 /// version, texte) et nombre de lignes supprimées. Sans `render`, seules les
 /// lignes ajoutées et le décompte sont produits (diff trop gros pour être
@@ -128,7 +132,7 @@ fn patch_lines(
     patch: &Patch,
     colored: &Colored,
     render: bool,
-) -> Result<(Vec<DiffLine>, Vec<(usize, String)>, usize), String> {
+) -> Result<PatchLines, String> {
     let mut lines = vec![];
     let mut added = vec![];
     let mut deleted = 0;

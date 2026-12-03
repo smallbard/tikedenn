@@ -496,7 +496,7 @@ fn python_functions(toks: &[Tok]) -> Vec<Function> {
                 starts.push((t.line, t.col, i));
             }
         }
-        let line_first = starts.last().map_or(false, |s| s.0 == t.line && (s.2 == i || (s.2 + 1 == i && toks[s.2].text == "async")));
+        let line_first = starts.last().is_some_and(|s| s.0 == t.line && (s.2 == i || (s.2 + 1 == i && toks[s.2].text == "async")));
         if t.kind == Kind::Ident && t.text == "def" && line_first {
             defs.push((i, starts.last().map_or(0, |s| s.1), t.line));
         }
@@ -532,7 +532,7 @@ fn python_functions(toks: &[Tok]) -> Vec<Function> {
     let mut nest_stack: Vec<usize> = vec![];
     for (n, &(line, col, first)) in starts.iter().enumerate() {
         let end = starts.get(n + 1).map_or(toks.len(), |s| s.2);
-        while nest_stack.last().map_or(false, |&c| c >= col) {
+        while nest_stack.last().is_some_and(|&c| c >= col) {
             nest_stack.pop();
         }
         let Some(f) = innermost(line) else { continue };
@@ -989,7 +989,7 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
         for (s, h) in hs.iter().enumerate() {
             if let Some(h) = h {
                 let entry = index.entry(*h).or_insert_with(|| Some(vec![]));
-                if entry.as_ref().map_or(false, |v| v.len() >= MAX_OCCURRENCES) {
+                if entry.as_ref().is_some_and(|v| v.len() >= MAX_OCCURRENCES) {
                     *entry = None;
                 }
                 if let Some(v) = entry {
@@ -1002,7 +1002,7 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
     // Empreintes trop fréquentes oubliées : elles ne participent à aucun bloc.
     for hs in hashes.iter_mut() {
         for h in hs.iter_mut() {
-            if h.map_or(false, |h| index[&h].is_none()) {
+            if h.is_some_and(|h| index[&h].is_none()) {
                 *h = None;
             }
         }
@@ -1092,7 +1092,7 @@ pub fn analyze(changed: &[Changed], others: &[Source], corpus_truncated: bool) -
         }
         *k += 1;
     }
-    blocks.sort_by(|a, b| (b.lines * (b.others.len() + 1)).cmp(&(a.lines * (a.others.len() + 1))));
+    blocks.sort_by_key(|b| std::cmp::Reverse(b.lines * (b.others.len() + 1)));
     report.hidden_duplicates = blocks.len().saturating_sub(MAX_DUPLICATES);
     blocks.truncate(MAX_DUPLICATES);
     report.duplicates = blocks;
@@ -1108,7 +1108,7 @@ fn make_loc(corpus: &[CorpusFile], changed: &[Changed], g: usize, t: usize, len:
         start,
         end,
         identical,
-        in_diff: c.map_or(false, |c| (start..=end).any(|l| c.added.contains(&l))),
+        in_diff: c.is_some_and(|c| (start..=end).any(|l| c.added.contains(&l))),
         file_index: c.map(|c| c.file_index),
         code: vec![],
     }

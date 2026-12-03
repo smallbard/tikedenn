@@ -12,9 +12,9 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     Form,
 };
-use axum_extra::extract::cookie::{Cookie, SameSite, SignedCookieJar};
+use axum_extra::extract::cookie::{Cookie, Key, SameSite, SignedCookieJar};
 use rand::RngCore;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -61,13 +61,13 @@ pub fn create_session(conn: &Connection, uid: i64) -> rusqlite::Result<String> {
 }
 
 /// Id du compte de la session `token`, si elle existe et n'a pas expiré.
-pub fn session_user(conn: &Connection, token: &str) -> Option<i64> {
+pub fn session_user(conn: &Connection, token: &str) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
         "SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > datetime('now')",
         [hash_session_token(token)],
         |r| r.get(0),
     )
-    .ok()
+    .optional()
 }
 
 /// Révoque toutes les sessions du compte `uid`, sauf celle de jeton `keep`
@@ -86,12 +86,31 @@ pub fn session_token(jar: &SignedCookieJar) -> Option<String> {
 }
 
 /// Utilisateur courant d'après le cookie de session signé : la session doit
-/// exister côté serveur et ne pas avoir expiré.
+/// exister côté serveur et ne pas avoir expiré. Une erreur de pool ou de
+/// base est journalisée (la requête est alors traitée comme anonyme).
 pub fn current_user(state: &AppState, jar: &SignedCookieJar) -> Option<CurrentUser> {
     let token = session_token(jar)?;
-    let conn = state.db.get().ok()?;
-    let uid = session_user(&conn, &token)?;
-    let csrf = crate::csrf::token(&state.key, &token);
+    let conn = match state.db.get() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[tikedenn] current_user: database pool error: {e}");
+            return None;
+        }
+    };
+    match load_current_user(&conn, &state.key, &token) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("[tikedenn] current_user: database error: {e}");
+            None
+        }
+    }
+}
+
+fn load_current_user(conn: &Connection, key: &Key, token: &str) -> rusqlite::Result<Option<CurrentUser>> {
+    let Some(uid) = session_user(conn, token)? else {
+        return Ok(None);
+    };
+    let csrf = crate::csrf::token(key, token);
     conn.query_row(
         "SELECT id, username, is_admin, (SELECT COUNT(*) FROM tasks WHERE status = 'review')
          FROM users WHERE id = ?1",
@@ -106,7 +125,7 @@ pub fn current_user(state: &AppState, jar: &SignedCookieJar) -> Option<CurrentUs
             })
         },
     )
-    .ok()
+    .optional()
 }
 
 /// Hachage Argon2 d'un mot de passe, synchrone : coûteux en CPU (et ~19 Mio
@@ -512,9 +531,9 @@ mod tests {
         let t2 = create_session(&conn, 1).unwrap();
         assert_ne!(t1, t2);
         assert_eq!(t1.len(), 64);
-        assert_eq!(session_user(&conn, &t1), Some(1));
-        assert_eq!(session_user(&conn, &t2), Some(1));
-        assert_eq!(session_user(&conn, "forged"), None);
+        assert_eq!(session_user(&conn, &t1).unwrap(), Some(1));
+        assert_eq!(session_user(&conn, &t2).unwrap(), Some(1));
+        assert_eq!(session_user(&conn, "forged").unwrap(), None);
         // Seul le hachage est stocké.
         let stored: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [&t1], |r| r.get(0))
@@ -532,9 +551,9 @@ mod tests {
         let expected: String = conn
             .query_row("SELECT datetime('now', ?1)", [format!("+{SESSION_DAYS} days")], |r| r.get(0))
             .unwrap();
-        assert!(expires <= expected && expires > "2000".to_string());
+        assert!(expires <= expected && expires.as_str() > "2000");
         conn.execute("UPDATE sessions SET expires_at = datetime('now', '-1 second')", []).unwrap();
-        assert_eq!(session_user(&conn, &t), None);
+        assert_eq!(session_user(&conn, &t).unwrap(), None);
         // Purge des sessions expirées à la création suivante.
         create_session(&conn, 2).unwrap();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
@@ -549,11 +568,11 @@ mod tests {
         let b = create_session(&conn, 2).unwrap();
         // L'administrateur change son propre mot de passe : il garde sa session.
         assert_eq!(revoke_sessions(&conn, 1, Some(&a2)).unwrap(), 1);
-        assert_eq!(session_user(&conn, &a1), None);
-        assert_eq!(session_user(&conn, &a2), Some(1));
+        assert_eq!(session_user(&conn, &a1).unwrap(), None);
+        assert_eq!(session_user(&conn, &a2).unwrap(), Some(1));
         assert_eq!(revoke_sessions(&conn, 1, None).unwrap(), 1);
-        assert_eq!(session_user(&conn, &a2), None);
-        assert_eq!(session_user(&conn, &b), Some(2));
+        assert_eq!(session_user(&conn, &a2).unwrap(), None);
+        assert_eq!(session_user(&conn, &b).unwrap(), Some(2));
     }
 
     #[tokio::test]
@@ -571,11 +590,11 @@ mod tests {
         let conn = setup();
         let b = create_session(&conn, 2).unwrap();
         conn.execute("DELETE FROM users WHERE id = 2", []).unwrap();
-        assert_eq!(session_user(&conn, &b), None);
+        assert_eq!(session_user(&conn, &b).unwrap(), None);
         // Le compte suivant ne réutilise pas l'id 2 (le plus grand).
         conn.execute("INSERT INTO users (username, email, pass_hash) VALUES ('c', 'c@x', 'h')", [])
             .unwrap();
         assert_eq!(conn.last_insert_rowid(), 3);
-        assert_eq!(session_user(&conn, &b), None);
+        assert_eq!(session_user(&conn, &b).unwrap(), None);
     }
 }

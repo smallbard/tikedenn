@@ -187,7 +187,7 @@ pub async fn post(
     let reply = match &body {
         Value::Array(batch) => {
             let replies: Vec<Value> = batch.iter().filter_map(|m| handle(&state, &actor, scope, m)).collect();
-            (!replies.is_empty()).then(|| Value::Array(replies))
+            (!replies.is_empty()).then_some(Value::Array(replies))
         }
         msg => handle(&state, &actor, scope, msg),
     };

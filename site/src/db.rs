@@ -203,6 +203,7 @@ fn migrate_v8(conn: &Connection) -> anyhow::Result<()> {
 ///   colonnes critères d'acceptation, priorité et prise en charge (bail) ;
 /// - `projects` : branche de base et nom de publication (`publish <nom>`) ;
 /// - dépendances entre tâches, journal des tâches, tokens d'API.
+///
 /// Le schéma de base (CREATE TABLE IF NOT EXISTS plus haut) reste celui de la
 /// v2 : les évolutions ultérieures passent toutes par les migrations.
 fn migrate_v3(conn: &Connection) -> anyhow::Result<()> {

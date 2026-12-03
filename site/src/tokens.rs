@@ -25,9 +25,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Requêtes permises par token et par minute.
-const RATE_LIMIT_PER_MINUTE: u32 = 600;
+pub const RATE_LIMIT_PER_MINUTE: u32 = 600;
 
-fn hash_token(token: &str) -> String {
+pub fn hash_token(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -174,17 +174,23 @@ pub async fn delete(
 }
 
 /// Limitation de débit par token (fenêtre fixe d'une minute, en mémoire).
-fn rate_limited(token_id: i64) -> bool {
-    static WINDOWS: Mutex<Option<HashMap<i64, (Instant, u32)>>> = Mutex::new(None);
-    let mut guard = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let now = Instant::now();
-    let entry = map.entry(token_id).or_insert((now, 0));
-    if now.duration_since(entry.0).as_secs() >= 60 {
-        *entry = (now, 0);
+#[derive(Default)]
+pub struct RateLimiter {
+    windows: Mutex<HashMap<i64, (Instant, u32)>>,
+}
+
+impl RateLimiter {
+    /// Compte une requête du token ; vrai si la limite de la fenêtre est dépassée.
+    fn limited(&self, token_id: i64) -> bool {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(token_id).or_insert((now, 0));
+        if now.duration_since(entry.0).as_secs() >= 60 {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 > RATE_LIMIT_PER_MINUTE
     }
-    entry.1 += 1;
-    entry.1 > RATE_LIMIT_PER_MINUTE
 }
 
 /// Middleware de `/api/v1` et `/mcp` : authentifie le token et insère
@@ -233,7 +239,7 @@ pub async fn require_token(State(state): State<AppState>, mut req: Request, next
         Ok(None) => return ApiError::new(StatusCode::UNAUTHORIZED, "Invalid or revoked token.").into_response(),
         Err(e) => return e.into_response(),
     };
-    if rate_limited(token_id) {
+    if state.rate_limiter.limited(token_id) {
         return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded; slow down.").into_response();
     }
     let read_only = scope == "read";

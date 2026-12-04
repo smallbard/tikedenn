@@ -1,6 +1,6 @@
 # Service systemd *utilisateur* du worker Tikedenn (tkd worker) : démarre avec
-# la machine et relance le worker s'il s'arrête. Voir la section « Worker au
-# démarrage » du README.
+# la machine et relance le worker s'il s'arrête. Voir la section « Starting with
+# the machine » du manuel (docs/MANUAL.md).
 #
 #   cp cli/deploy/tikedenn-worker.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload

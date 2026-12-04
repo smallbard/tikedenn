@@ -84,9 +84,13 @@ first.
 
 ### Board
 
-- **Shared** by all users, filterable by project and refreshed automatically
-  (htmx): priority, dependencies ("blocked by #12"), agent holding the task,
-  branch. Drag and drop between columns.
+- **Shared** by all users, filterable by project: priority, dependencies
+  ("blocked by #12"), agent holding the task, branch. Drag and drop between
+  columns.
+- **Refreshed automatically** every 20 s while the tab is visible, and as soon
+  as it becomes visible again; nothing is redrawn when the board has not
+  changed. If the session has expired, the page goes to the login form and
+  comes back to the board afterwards.
 - Hovering a card highlights its dependencies and the tasks waiting for it.
 - **Suspend agents** (button above the board): agents finish their current
   tasks and deployments go on, but no `todo` task is taken until the

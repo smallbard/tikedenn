@@ -1,8 +1,11 @@
 <!-- Rechargé toutes les 20 s (suivi du travail des agents), sauf pendant un
-     glisser-déposer. -->
+     glisser-déposer ou quand l'onglet est caché ; aussitôt quand l'onglet
+     redevient visible. L'empreinte du tableau affiché accompagne la requête :
+     s'il n'a pas changé, le serveur répond 204 et rien n'est remplacé. -->
 <div id="board" class="board"
      hx-get="/dashboard/board?project={{ selected_project }}{% if all_done %}&amp;done=all{% endif %}"
-     hx-trigger="every 20s [!document.querySelector('.dragging')]"
+     hx-trigger="every 20s [document.visibilityState === 'visible' && !document.querySelector('.dragging')], visibilitychange[document.visibilityState === 'visible'] from:document"
+     hx-headers='{"X-Board-Version": "{{ version }}"}'
      hx-swap="outerHTML">
   <!-- Suspension des agents : ils finissent leurs tâches en cours, mais ne
        prennent plus de tâche todo tant qu'elle n'est pas levée. -->

@@ -262,7 +262,7 @@ pub async fn register_form(Query(q): Query<NextQuery>) -> Response {
 /// (que les navigateurs traitent comme `/`, d'où `/\hote`) et tout caractère
 /// de contrôle (les navigateurs retirent TAB/LF/CR des URL : `/\t/hote`
 /// deviendrait `//hote`).
-fn is_local_path(n: &str) -> bool {
+pub fn is_local_path(n: &str) -> bool {
     n.starts_with('/')
         && !n.starts_with("//")
         && !n.chars().any(|c| c == '\\' || c.is_control())

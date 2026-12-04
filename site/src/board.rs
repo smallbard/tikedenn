@@ -16,9 +16,11 @@ use crate::AppState;
 use askama::Template;
 use axum::{
     extract::{Extension, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Form,
 };
+use sha2::Digest;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use tikedenn_common::{is_valid_status, DEFAULT_PRIORITY, PRIORITIES};
@@ -76,6 +78,21 @@ pub struct BoardTemplate {
     pub suspension: Option<workflow::Suspension>,
     /// Colonne done complète (`?done=all`), préservée au rafraîchissement.
     pub all_done: bool,
+    /// Empreinte du tableau rendu (`stamp`), renvoyée par htmx dans
+    /// `X-Board-Version` : inchangé → 204, rien n'est remplacé.
+    pub version: String,
+}
+
+impl BoardTemplate {
+    /// Calcule l'empreinte du tableau (rendu sans empreinte, haché) et la
+    /// pose dans `version`.
+    fn stamp(&mut self) -> AppResult<()> {
+        self.version.clear();
+        let html = self.render().map_err(|e| AppError::Internal(format!("template error: {e}")))?;
+        let digest = sha2::Sha256::digest(html.as_bytes());
+        self.version = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+        Ok(())
+    }
 }
 
 #[derive(Template)]
@@ -167,6 +184,7 @@ fn load_board(state: &AppState, user: CurrentUser, q: &BoardQuery) -> AppResult<
         user: Some(user),
         selected_project: selected,
         all_done: q.all_done(),
+        version: String::new(),
     };
     Ok((projects, board))
 }
@@ -177,7 +195,8 @@ pub async fn dashboard(
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<BoardQuery>,
 ) -> AppResult {
-    let (projects, board) = load_board(&state, user, &q)?;
+    let (projects, mut board) = load_board(&state, user, &q)?;
+    board.stamp()?;
     Ok(render(&DashboardTemplate { projects, board }))
 }
 
@@ -187,8 +206,16 @@ pub async fn board_fragment(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<BoardQuery>,
+    headers: HeaderMap,
 ) -> AppResult {
-    let (_, board) = load_board(&state, user, &q)?;
+    let (_, mut board) = load_board(&state, user, &q)?;
+    board.stamp()?;
+    let shown = headers.get("x-board-version").and_then(|v| v.to_str().ok());
+    if shown == Some(board.version.as_str()) {
+        // htmx ne remplace rien sur un 204 : survol, défilement des
+        // colonnes et focus sont préservés.
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     Ok(render(&board))
 }
 
@@ -659,10 +686,10 @@ mod tests {
         assert_eq!(done.tasks.first().unwrap().id, 2);
         assert_eq!(done.tasks.last().unwrap().id, 31);
         assert!(done.over_done_limit());
-        let html = BoardTemplate { user: None, selected_project: 0, columns: cols, suspension: None, all_done: false }.render().unwrap();
+        let html = BoardTemplate { user: None, selected_project: 0, columns: cols, suspension: None, all_done: false, version: String::new() }.render().unwrap();
         assert!(html.contains(r#"data-total="37""#) && html.contains("Show all 37 done tasks"), "{html}");
         let cols = board_columns(&conn, &p, 0, true).unwrap();
-        let html = BoardTemplate { user: None, selected_project: 0, columns: cols, suspension: None, all_done: true }.render().unwrap();
+        let html = BoardTemplate { user: None, selected_project: 0, columns: cols, suspension: None, all_done: true, version: String::new() }.render().unwrap();
         assert!(html.contains("project=0&amp;done=all\"") && html.contains("Show only the last 30"), "{html}");
         let cols = board_columns(&conn, &p, 2, false).unwrap();
         let done = cols.iter().find(|c| c.status.value == "done").unwrap();

@@ -173,3 +173,64 @@ async fn login_redirects_only_to_local_paths() {
     assert!(r.body.contains("Invalid credentials."));
     assert!(!r.headers.contains_key(header::SET_COOKIE));
 }
+
+/// Requête htmx du rafraîchissement du tableau, avec la page affichée et
+/// l'empreinte du tableau affiché.
+fn board_refresh(cookie: Option<&str>, version: &str) -> Request<Body> {
+    let mut req = Request::builder()
+        .uri("/dashboard/board?project=0")
+        .header("HX-Request", "true")
+        .header("HX-Current-URL", "https://tikedenn.example/dashboard?project=2#col-review")
+        .header("X-Board-Version", version);
+    if let Some(c) = cookie {
+        req = req.header(header::COOKIE, c);
+    }
+    req.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn htmx_requests_without_session_redirect_the_whole_page() {
+    let t = TestApp::new();
+    // Pas de 303 (suivi par le navigateur, page de connexion insérée dans le
+    // tableau) : 401 + HX-Redirect, retour vers la page affichée.
+    let r = t.send(board_refresh(None, "")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.headers["HX-Redirect"], "/login?next=%2Fdashboard%3Fproject%3D2");
+    assert!(r.headers.get(header::LOCATION).is_none());
+    // URL courante absente ou douteuse : vers /login tout court.
+    let req = Request::builder().uri("/dashboard/board").header("HX-Request", "true").body(Body::empty()).unwrap();
+    assert_eq!(t.send(req).await.headers["HX-Redirect"], "/login");
+    let req = Request::builder()
+        .uri("/dashboard/board")
+        .header("HX-Request", "true")
+        .header("HX-Current-URL", "https://evil.example//evil.example/x")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(t.send(req).await.headers["HX-Redirect"], "/login");
+}
+
+#[tokio::test]
+async fn board_refresh_is_empty_while_the_board_is_unchanged() {
+    let t = TestApp::new();
+    t.exec("INSERT INTO tasks (user_id, title, status) VALUES (1, 'first', 'todo')");
+    let s = t.login(1);
+    let version = |body: &str| {
+        let (_, rest) = body.split_once(r#""X-Board-Version": ""#).expect("board version");
+        rest[..rest.find('"').unwrap()].to_string()
+    };
+    // La page et le fragment portent la même empreinte.
+    let page = version(&t.page(Some(&s), "/dashboard?project=0").await.body);
+    assert_eq!(page.len(), 24);
+    let r = t.send(board_refresh(Some(&s.cookie), "")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(version(&r.body), page);
+    // Inchangé : 204, rien à remplacer.
+    let r = t.send(board_refresh(Some(&s.cookie), &page)).await;
+    assert_eq!((r.status, r.body.as_str()), (StatusCode::NO_CONTENT, ""));
+    // Une tâche de plus : nouveau tableau, nouvelle empreinte.
+    t.exec("INSERT INTO tasks (user_id, title, status) VALUES (1, 'second', 'todo')");
+    let r = t.send(board_refresh(Some(&s.cookie), &page)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("second"));
+    assert_ne!(version(&r.body), page);
+}

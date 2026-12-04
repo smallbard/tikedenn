@@ -29,6 +29,7 @@ mod http_tests;
 
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
+    http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post, put},
@@ -97,11 +98,36 @@ async fn require_auth(
         req.extensions_mut().insert(u);
         return next.run(req).await;
     }
-    let dest = match req.uri().path_and_query().map(|pq| pq.as_str()) {
+    // Requête htmx (rafraîchissement du tableau…) : une redirection serait
+    // suivie par le navigateur et la page de connexion insérée dans la page.
+    // `HX-Redirect` fait naviguer la page entière, et le retour après
+    // connexion vise la page affichée (`HX-Current-URL`), pas le fragment.
+    let htmx = req.headers().contains_key("hx-request");
+    let target = if htmx {
+        req.headers()
+            .get("hx-current-url")
+            .and_then(|v| v.to_str().ok())
+            .and_then(local_part)
+    } else {
+        req.uri().path_and_query().map(|pq| pq.as_str().to_string())
+    };
+    let dest = match target.as_deref() {
         None | Some("/") => "/login".into(),
         Some(target) => format!("/login?next={}", util::urlencode(target)),
     };
+    if htmx {
+        return (StatusCode::UNAUTHORIZED, jar, [("HX-Redirect", dest)]).into_response();
+    }
     (jar, Redirect::to(&dest)).into_response()
+}
+
+/// Chemin et query d'une URL absolue (`https://hote/chemin?q` → `/chemin?q`),
+/// s'il s'agit d'un chemin local acceptable comme cible de redirection.
+fn local_part(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = &rest[rest.find('/')?..];
+    let path = path.split('#').next().unwrap_or(path);
+    auth::is_local_path(path).then(|| path.to_string())
 }
 
 /// Routeur complet de l'application (aussi utilisé par les tests http, sur

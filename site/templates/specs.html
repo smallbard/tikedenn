@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Specs — {{ project.name }} — Tikedenn{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Specs <small style="font-weight:normal">{{ project.name }}</small></h1>
+  <a class="linklike" href="/dashboard?project={{ project.id }}">← Board</a>
+  <a class="linklike" href="/projects">Projects</a>
+</div>
+<p class="empty">Specs live in the project's repository, in <code>{{ spec_dir }}/</code> (one folder per feature: <code>spec.md</code> — what and why, <code>plan.md</code> — how), in the GitHub Spec Kit format.
+  Tasks refer to a spec by its folder; a spec is approved by merging the branch that writes it.
+  {% if !base.is_empty() %}Read from <code>{{ base }}</code>.{% endif %}</p>
+
+<div class="spec-actions">
+  <a class="button" href="/tasks/new?project={{ project.id }}&amp;kind=specify">New spec (specify task)</a>
+</div>
+
+{% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
+
+{% if let Some((path, html)) = constitution %}
+<details class="spec-doc">
+  <summary>Constitution <small class="empty">{{ path }}</small></summary>
+  <div class="markdown">{{ html|safe }}</div>
+</details>
+{% endif %}
+
+{% if specs.is_empty() %}
+{% if error.is_none() %}<p class="empty">No spec yet in <code>{{ spec_dir }}/</code>. Create a <em>specify</em> task: an agent writes the spec on a branch, you review and approve it.</p>{% endif %}
+{% else %}
+<div class="specs-list">
+  {% for s in specs %}
+  <div class="card spec-item">
+    <div class="card-head">
+      <a class="grow" href="{{ s.url(project.id) }}"><strong>{{ s.title }}</strong></a>
+      <code>{{ s.path }}</code>
+    </div>
+    <div class="spec-files">
+      {% if s.on_base %}{% for f in s.files %}{{ f }}{% if !loop.last %} · {% endif %}{% endfor %}
+      {% else %}⏳ not on the base branch yet (being written on a task branch, or outside <code>{{ spec_dir }}/</code>){% endif %}
+    </div>
+    {% if !s.counts.is_empty() %}
+    <div class="spec-counts">{% for (status, n) in s.counts %}<span class="tag st-{{ status }}">{{ status }} {{ n }}</span>{% endfor %}</div>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

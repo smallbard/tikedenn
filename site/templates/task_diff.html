@@ -14,6 +14,18 @@
 {% include "review_panel.html" %}
 {% endif %}
 
+{% if error.is_none() && !task.spec_ref.is_empty() %}
+{% let spec_files = self.spec_files() %}
+{% if self.spec_missing() %}
+<p class="drift-warning">⚠ This {{ task.kind }} task should write its document under <code>{{ task.spec_ref }}/</code>, but the branch does not change it.</p>
+{% else if !spec_files.is_empty() && task.kind == "implement" %}
+<p class="drift-warning">⚠ This branch changes the spec <code>{{ task.spec_ref }}</code>: review these changes first —
+  {% for (i, path) in spec_files %}<a href="#file-{{ i }}">{{ path }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.</p>
+{% else %}
+<p class="empty">📄 Spec <code>{{ task.spec_ref }}</code>{% if let Some(url) = task.spec_url() %} — <a href="{{ url }}">view the spec and its requirements</a>{% endif %}.</p>
+{% endif %}
+{% endif %}
+
 {% if let Some(e) = error %}
 <p class="error">{{ e }}</p>
 {% else if files.is_empty() %}

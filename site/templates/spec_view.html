@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — Specs — Tikedenn{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ title }}</h1>
+  <a class="linklike" href="/projects/{{ project.id }}/specs">← Specs of {{ project.name }}</a>
+</div>
+<p class="diff-head"><code>{{ path }}</code>
+  {% if !source.is_empty() %}— {% if merged %}on <code>{{ source }}</code>{% else %}⏳ not merged yet: shown from the task branch <code>{{ source }}</code>{% endif %}{% endif %}</p>
+
+{% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
+
+<div class="spec-actions">
+  <a class="button" href="{{ self.new_task_url("specify") }}" title="An agent revises spec.md">Revise the spec</a>
+  <a class="button" href="{{ self.new_task_url("plan") }}" title="An agent writes plan.md from the spec and the code">Plan</a>
+  <a class="button" href="{{ self.new_task_url("breakdown") }}" title="An agent creates the implementation tasks (in draft)">Break down into tasks</a>
+  <a class="button" href="{{ self.new_task_url("implement") }}">New implementation task</a>
+</div>
+
+<section>
+  <h2>Tasks</h2>
+  {% if tasks.is_empty() %}
+  <p class="empty">No task refers to this spec yet.</p>
+  {% else %}
+  <table class="coverage">
+    <tr><th>Task</th><th>Kind</th><th>Status</th><th>Requirements cited</th></tr>
+    {% for t in tasks %}
+    <tr>
+      <td><a href="/tasks/{{ t.id }}/edit?project={{ project.id }}">#{{ t.id }} {{ t.title }}</a></td>
+      <td>{% if t.kind_badge().is_empty() %}implement{% else %}{{ t.kind_badge() }}{% endif %}</td>
+      <td><span class="st-label st-{{ t.status }}">{{ t.status }}</span></td>
+      <td>{% for r in t.requirements %}<code>{{ r }}</code> {% endfor %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</section>
+
+{% if !requirements.is_empty() %}
+<section>
+  <h2>Requirements coverage <small class="empty">{{ self.covered() }} / {{ requirements.len() }} cited by an implementation task</small></h2>
+  <table class="coverage">
+    <tr><th>Requirement</th><th>Implementation tasks</th></tr>
+    {% for r in requirements %}
+    <tr>
+      <td><code>{{ r.id }}</code></td>
+      {% if r.tasks.is_empty() %}
+      <td class="uncovered">not covered</td>
+      {% else %}
+      <td>{% for (id, status) in r.tasks %}<a href="/tasks/{{ id }}/edit?project={{ project.id }}">#{{ id }}</a> <span class="st-label st-{{ status }}">{{ status }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </table>
+</section>
+{% endif %}
+
+{% for d in docs %}
+{% if let Some(html) = d.html %}
+<details class="spec-doc"{% if d.name != "tasks.md" %} open{% endif %}>
+  <summary>{{ d.name }}</summary>
+  <div class="markdown">{{ html|safe }}</div>
+</details>
+{% endif %}
+{% endfor %}
+{% if self.has_other_files() %}
+<p class="spec-files">Other files: {% for d in docs %}{% if d.html.is_none() %}<code>{{ d.name }}</code>{% if !d.note.is_empty() %} ({{ d.note }}){% endif %} {% endif %}{% endfor %}</p>
+{% endif %}
+{% endblock %}

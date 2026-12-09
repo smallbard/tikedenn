@@ -8,7 +8,7 @@ use crate::auth::CurrentUser;
 use crate::projects::{fetch_projects, ProjectRow};
 use crate::tasks::{
     apply_task_changes, count_done, current_fields, fetch_one_task, fetch_tasks, insert_task, norm_text, parse_deps,
-    validate_task, Status, TaskFilter, TaskRow, ValidTask, STATUSES,
+    validate_spec_fields, validate_task, Status, TaskFilter, TaskRow, ValidTask, KIND_CHOICES, STATUSES,
 };
 use crate::web::{redirect_with_error, render, AppError, AppResult};
 use crate::workflow::{self, Actor, WfError, WfResult};
@@ -103,6 +103,7 @@ pub struct TaskEditTemplate {
     pub projects: Vec<ProjectRow>,
     pub statuses: &'static [Status],
     pub priorities: &'static [&'static str],
+    pub kinds: &'static [(&'static str, &'static str)],
     /// Filtre projet actif du tableau, à préserver au retour.
     pub filter: i64,
     pub error: Option<String>,
@@ -117,9 +118,23 @@ pub struct TaskNewTemplate {
     pub user: Option<CurrentUser>,
     pub projects: Vec<ProjectRow>,
     pub priorities: &'static [&'static str],
+    pub kinds: &'static [(&'static str, &'static str)],
     /// Projet présélectionné (et filtre à préserver au retour).
     pub selected_project: i64,
+    /// Type et spec présélectionnés (boutons de la page d'une spec).
+    pub kind: String,
+    pub spec_ref: String,
     pub error: Option<String>,
+}
+
+impl TaskNewTemplate {
+    /// Type présélectionné (liste déroulante) ; implement par défaut.
+    pub fn is_kind(&self, k: &&str) -> bool {
+        match self.kind.as_str() {
+            "" => *k == tikedenn_common::DEFAULT_KIND,
+            kind => kind == *k,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -131,6 +146,9 @@ pub struct BoardQuery {
     done: Option<String>,
     /// Message d'erreur à réafficher (pages de création / d'édition).
     error: Option<String>,
+    /// Page de création : type et spec présélectionnés.
+    kind: Option<String>,
+    spec: Option<String>,
 }
 
 /// Option<i64> tolérante : champ absent OU chaîne vide → None.
@@ -230,7 +248,10 @@ pub async fn new_task_page(
         user: Some(user),
         projects,
         priorities: &PRIORITIES,
+        kinds: &KIND_CHOICES,
         selected_project: q.project.unwrap_or(0),
+        kind: q.kind.unwrap_or_default(),
+        spec_ref: q.spec.unwrap_or_default(),
         error: q.error,
     }))
 }
@@ -252,6 +273,7 @@ pub async fn edit_task_page(
         projects,
         statuses: &STATUSES,
         priorities: &PRIORITIES,
+        kinds: &KIND_CHOICES,
         filter: q.project.unwrap_or(0),
         error: q.error,
         head_sha: String::new(),
@@ -294,6 +316,12 @@ pub struct TaskForm {
     /// Ids des tâches dont celle-ci dépend (« 12, 15 »).
     #[serde(default)]
     depends_on: String,
+    /// Type de la tâche (vide = implement).
+    #[serde(default)]
+    kind: String,
+    /// Dossier de la spec dans le dépôt du projet.
+    #[serde(default)]
+    spec_ref: String,
     /// État cible (bouton d'état de la page d'édition) ; vide = inchangé.
     #[serde(default)]
     status: String,
@@ -311,6 +339,8 @@ pub struct TaskForm {
     orig_priority: Option<i64>,
     orig_branch: Option<String>,
     orig_depends_on: Option<String>,
+    orig_kind: Option<String>,
+    orig_spec_ref: Option<String>,
 }
 
 fn default_priority() -> i64 {
@@ -322,6 +352,10 @@ fn validate_form(conn: &Connection, task_id: i64, f: &TaskForm) -> rusqlite::Res
         return Ok(Err("Unknown task state.".into()));
     }
     let deps = parse_deps(&f.depends_on);
+    let (kind, spec_ref) = match validate_spec_fields(&f.kind, &f.spec_ref) {
+        Ok(v) => v,
+        Err(msg) => return Ok(Err(msg)),
+    };
     let checked = validate_task(conn, task_id, &f.title, Some(f.project), f.priority, &f.branch, &deps)?;
     Ok(checked.map(|(title, project_id, branch)| ValidTask {
         title,
@@ -331,6 +365,8 @@ fn validate_form(conn: &Connection, task_id: i64, f: &TaskForm) -> rusqlite::Res
         priority: f.priority,
         branch,
         depends_on: deps,
+        kind,
+        spec_ref,
     }))
 }
 
@@ -350,7 +386,12 @@ pub async fn create_task(
         }
     })?;
     if let Err(msg) = created {
-        let url = format!("/tasks/new?project={}", f.filter);
+        let url = format!(
+            "/tasks/new?project={}&kind={}&spec={}",
+            f.filter,
+            crate::util::urlencode(&f.kind),
+            crate::util::urlencode(&f.spec_ref)
+        );
         return Ok(redirect_with_error(&url, Some(&msg)));
     }
     Ok(redirect_dashboard(f.filter))
@@ -418,6 +459,8 @@ pub fn save_task_edit(conn: &Connection, actor: &Actor, id: i64, f: &TaskForm) -
         let description = merge_text("description", &f.description, &f.orig_description, &cur.description);
         let acceptance = merge_text("acceptance criteria", &f.acceptance, &f.orig_acceptance, &cur.acceptance);
         let branch = merge_text("branch", &f.branch, &f.orig_branch, &cur.branch);
+        let kind = merge_text("kind", &f.kind, &f.orig_kind, &cur.kind);
+        let spec_ref = merge_text("spec", &f.spec_ref, &f.orig_spec_ref, &cur.spec_ref);
         let cur_project = cur.project_id.unwrap_or(0);
         let project = merge_field(f.project, f.orig_project, &cur_project, |p| *p).unwrap_or_else(|()| {
             conflicts.push("project");
@@ -440,6 +483,10 @@ pub fn save_task_edit(conn: &Connection, actor: &Actor, id: i64, f: &TaskForm) -
                 conflicts.join(", ")
             )));
         }
+        let (kind, spec_ref) = match validate_spec_fields(&kind, &spec_ref) {
+            Ok(v) => v,
+            Err(msg) => return Ok(Err(msg)),
+        };
         let (title, project_id, branch) =
             match validate_task(conn, id, &title, Some(project), priority, &branch, &deps)? {
                 Ok(v) => v,
@@ -453,6 +500,8 @@ pub fn save_task_edit(conn: &Connection, actor: &Actor, id: i64, f: &TaskForm) -
             priority,
             branch,
             depends_on: deps,
+            kind,
+            spec_ref,
         };
         apply_task_changes(conn, actor, id, &cur, &new)?;
         Ok(Ok(()))
@@ -546,7 +595,7 @@ mod tests {
     }
 
     fn human() -> Actor {
-        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() })
+        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, to_answer: 0, csrf: String::new() })
     }
 
     /// Le formulaire tel que la page d'édition l'affiche pour la tâche 1
@@ -560,6 +609,8 @@ mod tests {
             priority: default_priority(),
             branch: String::new(),
             depends_on: String::new(),
+            kind: "implement".into(),
+            spec_ref: String::new(),
             status: String::new(),
             filter: 0,
             orig_title: Some("a".into()),
@@ -569,6 +620,8 @@ mod tests {
             orig_priority: Some(default_priority()),
             orig_branch: Some(String::new()),
             orig_depends_on: Some(String::new()),
+            orig_kind: Some("implement".into()),
+            orig_spec_ref: Some(String::new()),
         }
     }
 
@@ -648,6 +701,8 @@ mod tests {
             orig_priority: None,
             orig_branch: None,
             orig_depends_on: None,
+            orig_kind: None,
+            orig_spec_ref: None,
             ..opened_form()
         };
         assert_eq!(save(&conn, &f), Ok(()));

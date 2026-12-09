@@ -6,6 +6,8 @@
   </div>
   <div class="card-tags">
     {% if task.is_next %}<span class="tag next" title="The next task an agent will take">▶ next</span>{% endif %}
+    {% if task.awaiting_answer %}<span class="tag question" title="An agent asked a question: no agent takes the task before a human answers">❓ question</span>{% endif %}
+    {% if !task.kind_badge().is_empty() %}<span class="tag kind kind-{{ task.kind }}" title="Task kind: {{ task.kind }}">{{ task.kind_badge() }}</span>{% endif %}
     {% if let Some(from) = task.inherited_from %}
     <span class="tag prio-{{ task.eff_priority }}" title="Inherited from #{{ from }}, which waits for this task (own priority: {{ task.priority_label() }})">{{ task.eff_priority_label() }} ↑ #{{ from }}</span>
     {% else if task.priority != 1 %}<span class="tag prio-{{ task.priority }}">{{ task.priority_label() }}</span>{% endif %}
@@ -14,6 +16,9 @@
     {% endif %}
     {% if !task.branch.is_empty() %}
     <span class="tag" title="Git branch">⎇ {{ task.branch }}</span>
+    {% endif %}
+    {% if !task.spec_ref.is_empty() %}
+    <span class="tag spec" title="Spec in the project's repository">📄 {{ task.spec_ref }}</span>
     {% endif %}
     {% if task.claim_active %}
     <span class="tag claim" title="Claimed{% if let Some(u) = task.claimed_until %} until {{ u }} UTC{% endif %}">🤖 {{ task.claimed_by }}</span>

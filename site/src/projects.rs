@@ -24,6 +24,8 @@ pub struct ProjectRow {
     pub publish_name: String,
     /// Agent du worker ('' = défaut, claude, pi, none = humains seulement).
     pub agent: String,
+    /// Dossier des specs dans le dépôt ('' = `specs`).
+    pub spec_dir: String,
     /// Token optionnel (dépôt privé en https) de l'utilisateur courant ;
     /// jamais affiché dans l'UI.
     pub token: String,
@@ -39,6 +41,7 @@ impl ProjectRow {
             default_branch: self.default_branch.clone(),
             publish_name: self.publish_name.clone(),
             agent: self.agent.clone(),
+            spec_dir: self.spec_dir.clone(),
         }
     }
 }
@@ -49,7 +52,7 @@ pub fn fetch_projects(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<P
     conn.prepare(
         "SELECT p.id, p.name, p.git_repo, p.default_branch, p.publish_name,
                 COALESCE((SELECT t.token FROM project_tokens t WHERE t.project_id = p.id AND t.user_id = ?1), ''),
-                p.agent
+                p.agent, p.spec_dir
          FROM projects p ORDER BY p.name COLLATE NOCASE",
     )?
     .query_map([user_id], |r| {
@@ -61,6 +64,7 @@ pub fn fetch_projects(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<P
             publish_name: r.get(4)?,
             token: r.get(5)?,
             agent: r.get(6)?,
+            spec_dir: r.get(7)?,
         })
     })?
     .collect()
@@ -164,6 +168,7 @@ pub struct ProjectItemRow {
     pub default_branch: String,
     pub publish_name: String,
     pub agent: String,
+    pub spec_dir: String,
     pub tasks: i64,
     /// Un token est configuré pour ce dépôt par l'utilisateur courant
     /// (indicateur, jamais affiché en clair).
@@ -226,7 +231,7 @@ pub async fn projects_page(
                     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id),
                     (EXISTS (SELECT 1 FROM project_tokens t
                              WHERE t.project_id = p.id AND t.user_id = ?1)),
-                    p.agent
+                    p.agent, p.spec_dir
              FROM projects p ORDER BY p.name COLLATE NOCASE",
         )?
         .query_map([user.id], |r| {
@@ -239,6 +244,7 @@ pub async fn projects_page(
                 tasks: r.get(5)?,
                 has_token: r.get(6)?,
                 agent: r.get(7)?,
+                spec_dir: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -263,6 +269,16 @@ pub struct ProjectForm {
     publish_name: String,
     #[serde(default)]
     agent: String,
+    #[serde(default)]
+    spec_dir: String,
+}
+
+/// Champs du projet hors nom, dépôt et token, validés.
+struct ProjectExtras<'a> {
+    branch: &'a str,
+    publish: &'a str,
+    agent: &'a str,
+    spec_dir: &'a str,
 }
 
 impl ProjectForm {
@@ -271,8 +287,8 @@ impl ProjectForm {
         (self.name.trim(), self.git_repo.trim(), self.git_token.trim())
     }
 
-    /// Branche de base, nom de publication et agent, validés.
-    fn extras(&self) -> Result<(&str, &str, &str), &'static str> {
+    /// Branche de base, nom de publication, agent et dossier des specs, validés.
+    fn extras(&self) -> Result<ProjectExtras<'_>, &'static str> {
         let agent = self.agent.trim();
         if !tikedenn_common::is_valid_project_agent(agent) {
             return Err("Unknown agent.");
@@ -285,7 +301,11 @@ impl ProjectForm {
         if !tikedenn_common::is_valid_publish_name(publish) {
             return Err("Publish name: letters, digits, '-', '_' or '.' only, not starting with '-'.");
         }
-        Ok((branch, publish, agent))
+        let spec_dir = self.spec_dir.trim().trim_matches('/');
+        if !tikedenn_common::is_valid_repo_path(spec_dir) {
+            return Err("Specs folder: a folder of the repository such as specs or docs/specs.");
+        }
+        Ok(ProjectExtras { branch, publish, agent, spec_dir })
     }
 }
 
@@ -357,7 +377,7 @@ pub async fn create_project(
 ) -> AppResult {
     let (name, repo, token) = f.trimmed();
     let extras = validate_project(name, repo, token).and_then(|_| f.extras());
-    let (branch, publish, agent) = match extras {
+    let ProjectExtras { branch, publish, agent, spec_dir } = match extras {
         Ok(e) => e,
         Err(msg) => return Ok(projects_error(msg)),
     };
@@ -366,8 +386,9 @@ pub async fn create_project(
     }
     let conn = state.conn()?;
     if let Err(e) = conn.execute(
-        "INSERT INTO projects (name, git_repo, default_branch, publish_name, agent) VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![name, repo, branch, publish, agent],
+        "INSERT INTO projects (name, git_repo, default_branch, publish_name, agent, spec_dir)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![name, repo, branch, publish, agent, spec_dir],
     ) {
         return Ok(projects_error(project_write_error(e)?));
     }
@@ -384,7 +405,7 @@ pub async fn update_project(
 ) -> AppResult {
     let (name, repo, token) = f.trimmed();
     let extras = validate_project(name, repo, token).and_then(|_| f.extras());
-    let (branch, publish, agent) = match extras {
+    let ProjectExtras { branch, publish, agent, spec_dir } = match extras {
         Ok(e) => e,
         Err(msg) => return Ok(projects_error(msg)),
     };
@@ -393,9 +414,10 @@ pub async fn update_project(
     }
     let conn = state.conn()?;
     match conn.execute(
-        "UPDATE projects SET name = ?1, git_repo = ?2, default_branch = ?3, publish_name = ?4, agent = ?5
+        "UPDATE projects SET name = ?1, git_repo = ?2, default_branch = ?3, publish_name = ?4, agent = ?5,
+                spec_dir = ?7
          WHERE id = ?6",
-        rusqlite::params![name, repo, branch, publish, agent, id],
+        rusqlite::params![name, repo, branch, publish, agent, id, spec_dir],
     ) {
         Err(e) => return Ok(projects_error(project_write_error(e)?)),
         // Projet inexistant : ne pas créer de token orphelin (FK).
@@ -466,9 +488,13 @@ mod tests {
             default_branch: String::new(),
             publish_name: publish.into(),
             agent: String::new(),
+            spec_dir: String::new(),
         };
-        assert_eq!(form(" site ").extras().unwrap().1, "site");
-        assert_eq!(form("").extras().unwrap().1, "");
+        assert_eq!(form(" site ").extras().unwrap().publish, "site");
+        assert_eq!(form("").extras().unwrap().publish, "");
+        let dir = |d: &str| ProjectForm { spec_dir: d.into(), ..form("") };
+        assert_eq!(dir(" /docs/specs/ ").extras().unwrap().spec_dir, "docs/specs");
+        assert!(dir("../x").extras().is_err());
         for bad in ["-x", " --list", "--repo", "a b"] {
             assert!(form(bad).extras().is_err(), "{bad}");
         }

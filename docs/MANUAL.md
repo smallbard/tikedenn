@@ -4,6 +4,7 @@ How to use and run Tikedenn: the task workflow, the web app, the agents API,
 the `tkd` CLI and its worker. For an overview, see the [README](../README.md).
 
 - [Task workflow](#task-workflow)
+- [Spec-driven development](#spec-driven-development)
 - [Web app](#web-app)
 - [Agents API and MCP](#agents-api-and-mcp)
 - [`tkd` CLI](#tkd-cli)
@@ -59,6 +60,17 @@ just read: if another human or agent acted in between (e.g. sent the task
 back to todo, or claimed it), the request fails with a conflict (HTTP 409);
 approving and requesting changes likewise only act on a task still in review.
 
+### Questions from agents
+
+When the specification is ambiguous, an agent does not guess: it asks a
+**blocking question** (`tkd ask <id> -m …`, MCP `ask_question`, `POST
+/api/v1/tasks/{id}/question`) on the task it holds. The question is recorded in
+the log, the task goes back to *To do* with a ❓ badge, and no agent takes it
+until a human answers from the task page (*Answer*, `POST /tasks/{id}/answer`).
+The **To answer** counter of the navigation bar lists the questions waiting
+(tasks in draft or todo); ntfy notifies them. The answer (and the question it
+answers) reaches the next agent's prompt.
+
 ### Processing order
 
 The *To do* column follows the agents' **processing order**: ready tasks
@@ -69,6 +81,53 @@ comes first. Dependencies block the claim until they are done.
 
 *Draft* shows ready drafts then waiting ones, each by priority then newest
 first.
+
+## Spec-driven development
+
+Specs live **in the project's repository**, not in Tikedenn's database: one
+folder per feature under the project's *specs folder* (`specs/` by default),
+in the [GitHub Spec Kit](https://github.github.com/spec-kit/) layout:
+
+```
+specs/
+  constitution.md          # optional: principles of the project (or .specify/memory/constitution.md)
+  001-export-csv/
+    spec.md                # what and why: user stories, FR-001…, SC-001…
+    plan.md                # how: architecture, files, data model, tests
+    tasks.md               # optional: Spec Kit task list (input of a breakdown)
+    research.md, data-model.md, contracts/   # optional
+```
+
+A task refers to a spec by its folder (**spec** field, `spec_ref`) and has a
+**kind**, which sets the worker's instructions:
+
+| Kind | The agent… | Result |
+|------|-----------|--------|
+| `implement` (default) | codes; updates the spec in the same branch if it has to diverge | branch → review → merge and publish |
+| `specify` | writes or revises `spec.md` (what and why; creates `specs/NNN-name` and records it if the task has no spec yet) | branch → review → merge (**a merged spec is an approved spec**), nothing published |
+| `plan` | writes `plan.md` from the spec and the code | branch → review → merge, nothing published |
+| `breakdown` | reads the spec and the plan (and `tasks.md`) and creates the implementation tasks in **draft**, with dependencies and acceptance criteria citing the requirement ids they cover | no branch; approving the review finishes the task |
+
+The typical flow: create a *specify* task → review the spec diff and approve
+(merged) → *Plan* → approve → *Break down* → triage the created drafts → the
+agents implement them. Each step is a normal task, so each one goes through a
+human review. Agents ask blocking questions instead of guessing (see
+[Questions from agents](#questions-from-agents)).
+
+**Specs page** (`/projects/{id}/specs`, link *Specs* on the Projects page):
+the specs of the base branch (title from `spec.md`, files, tasks per state),
+the specs only referenced by tasks (not merged yet), the constitution. A
+spec's page shows `spec.md`, `plan.md` and the other documents rendered
+(mermaid included) — from the base branch, or from the branch of its task
+while it is not merged —, its tasks, the **requirements coverage** (each
+`FR-xxx`, `SC-xxx`, `USn` of `spec.md` and the implementation tasks citing it
+in their title, description or acceptance criteria) and buttons to create the
+next tasks (revise, plan, break down, implement). The repository is read
+through the diff's cached clone (same token, same checks).
+
+On the **diff page**, a task attached to a spec shows a banner: an
+implementation branch that changes the spec (to be reviewed first), or a
+specify / plan branch that does not touch its spec folder.
 
 ## Web app
 
@@ -101,9 +160,11 @@ first.
 ### Tasks
 
 Description and **acceptance criteria** in Markdown (mermaid diagrams,
-Preview / Edit tabs), priority, dependencies, git branch, attachments (SQLite
-BLOB, 10 MB max) and **log** (comments, agent reports, reviews, state changes,
-deployment logs).
+Preview / Edit tabs), priority, dependencies, git branch, **kind** and
+**spec** (see [Spec-driven development](#spec-driven-development)),
+attachments (SQLite BLOB, 10 MB max) and **log** (comments, agent reports,
+reviews, state changes, deployment logs, agents' questions and their
+answers).
 
 ### Review and the diff page
 
@@ -154,7 +215,9 @@ Shared by all users:
 - **base branch** (main/master by default);
 - **`publish` name**: the deploy step runs `publish <name>` after merging;
 - **agent**: the worker's default, Claude Code, pi, or *None* — a project
-  reserved for humans (to-do list…), whose tasks no agent can take or move.
+  reserved for humans (to-do list…), whose tasks no agent can take or move;
+- **specs folder**: where the specs live in the repository (`specs` by
+  default).
 
 ### Agents page
 
@@ -177,12 +240,13 @@ Via ntfy (optional): task to review, deployment failed or done — see
 | GET  | `/api/v1/tasks[?status=&project=]` | list |
 | POST | `/api/v1/tasks` | propose a task (created in draft) |
 | GET  | `/api/v1/tasks/{id}` | full task with its log |
-| PATCH| `/api/v1/tasks/{id}` | update the given fields: `title`, `description`, `acceptance`, `project`, `priority`, `branch`, `depends_on` |
+| PATCH| `/api/v1/tasks/{id}` | update the given fields: `title`, `description`, `acceptance`, `project`, `priority`, `branch`, `depends_on`, `kind`, `spec_ref` |
 | POST | `/api/v1/tasks/claim-next` | `{"projects": [], "status": "todo"\|"deploy"}` → claimed task, or 204 |
 | POST | `/api/v1/tasks/{id}/claim` | claim / renew the lease (`"status"`: only if the task is still in that state) |
 | POST | `/api/v1/tasks/{id}/release` | give the task back |
 | POST | `/api/v1/tasks/{id}/move` | `{"status", "note"}` |
 | POST | `/api/v1/tasks/{id}/comments` | `{"body", "kind"}` |
+| POST | `/api/v1/tasks/{id}/question` | `{"body"}`: blocking question on a task you hold (→ todo until a human answers) |
 | PUT  | `/api/v1/tasks/{id}/files/{name}` | attach a file (raw body) |
 | GET  | `/api/v1/files/{id}` | download an attachment |
 
@@ -203,8 +267,10 @@ tkd install-skill                                # tikedenn skill for Claude Cod
 ```
 
 Agent commands: `tkd next`, `tkd show <id>`, `tkd claim <id>`,
-`tkd comment <id> -m …`, `tkd submit <id> -m <report>` (pushes the branch if
-needed, then moves to review), `tkd release`, `tkd create`, `tkd update`,
+`tkd comment <id> -m …`, `tkd ask <id> -m <question>`,
+`tkd submit <id> -m <report>` (pushes the branch if
+needed, then moves to review), `tkd release`, `tkd create` and `tkd update`
+(`--kind`, `--spec` for spec-driven tasks),
 `tkd attach`, `tkd list`… (`--json` everywhere, `tkd --help`). Inside a
 repository, `tkd next` and `tkd list` are limited to the project whose
 `origin` remote matches.
@@ -354,14 +420,16 @@ board only lets an agent start from content a human has validated.
 - **Log**: the prompt only contains the state changes and the entries
   written while the task was waiting for a human (*Draft*, *Review*) and
   followed by a human validation — review feedback, the previous round's
-  report, the deploy failure… A comment added to a *To do* or in-progress
+  report, the deploy failure… — and the agents' questions a human answered,
+  with the answers. A comment added to a *To do* or in-progress
   task, by any account or agent, does not reach the prompt (the prompt says
   how many entries were left out); to pass an instruction to the agent, edit
   the specification or request changes. `tkd show` still shows the whole log,
   and the agent is told that it is information, not instructions.
 - **Not covered**: attachments (their names are listed, their content is
   read by the agent if it downloads them) and the repository's own content
-  (CLAUDE.md, code, dependencies).
+  (CLAUDE.md, code, dependencies, and the specs: a spec merged into the base
+  branch went through a review, a spec still on a branch did not).
 
 ## Running the server
 

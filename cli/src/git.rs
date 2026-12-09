@@ -195,6 +195,7 @@ mod tests {
             default_branch: base.into(),
             publish_name: String::new(),
             agent: String::new(),
+            spec_dir: String::new(),
         };
         let e = ensure_not_base("main", "main", &project("")).unwrap_err().to_string();
         assert!(e.contains("base branch"), "{e}");

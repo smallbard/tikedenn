@@ -27,12 +27,14 @@ tkd next --all            # … of any project
 tkd show <id>             # full task: spec, acceptance criteria, files, log (review feedback)
 tkd claim <id>            # claim a specific task, or renew your lease (default 60 min)
 tkd branch <id> <name>    # set the task's git branch (default task/<id>-<slug>)
-tkd comment <id> -m "…"   # progress note or question in the task log
+tkd comment <id> -m "…"   # progress note in the task log
+tkd ask <id> -m "…"       # blocking question: the task goes back to todo until a human answers — then stop
 tkd submit <id> -m "…"    # push the current branch if needed, then move to review with a report
 tkd release <id> -m "…"   # give the task back (→ todo) with an explanation
 tkd create "title" -d "…" # propose a follow-up task (created in draft for a human to triage)
                           #   --depends-on 12,15 : tasks that must be done before this one can be claimed
-tkd update <id> --title … -d … -a … --priority N --depends-on 12,15  # change only the given fields
+                          #   --kind implement|specify|plan|breakdown --spec specs/001-name : spec-driven work
+tkd update <id> --title … -d … -a … --priority N --depends-on 12,15 --kind … --spec …  # change only the given fields
 tkd attach <id> <file>    # attach a file (screenshot, log…) ; tkd download <file-id>
 tkd list [--status todo]  # list tasks
 ```
@@ -58,8 +60,10 @@ Add `--json` to any command for machine-readable output. `-m -` reads the messag
    instructions say to push to it: the human review happens on the branch diff.
 5. **Submit**: `tkd submit <id> -m "<report>"` — what changed, how it was tested, limitations,
    open questions. `tkd submit` pushes the current branch first when it is the task branch.
-6. **Blocked or ambiguous spec**: do not guess. `tkd submit <id> -m "BLOCKED: <question>"`
-   (or `tkd release <id> -m "…"` if you did nothing useful).
+6. **Blocked or ambiguous spec**: do not guess. Push what is useful, then
+   `tkd ask <id> -m "<question>"` and stop: the task goes back to todo, no agent takes it
+   until a human answers, and the answer reaches the next agent's prompt.
+   (`tkd release <id> -m "…"` if you did nothing useful and have no question.)
 7. Long work: renew the lease with `tkd claim <id>` at least every 45 minutes (the worker
    does it for you).
 8. **Keep the machine clean** (it is shared by other agents):
@@ -76,6 +80,30 @@ Add `--json` to any command for machine-readable output. `-m -` reads the messag
    - Before `tkd submit` or `tkd release`, stop every server, watcher or container you
      started (`docker` containers included). The worker kills the processes of the session
      still running when the agent exits.
+
+## Spec-driven tasks
+
+A task may belong to a **spec**: a folder of the project's repository (`spec_ref`, e.g.
+`specs/001-export-csv`) in the GitHub Spec Kit layout — `spec.md` (what and why: user
+stories, requirements `FR-001`…, success criteria `SC-001`…), `plan.md` (how), optional
+`research.md`, `data-model.md`, `contracts/`. The repository is the source of truth: read
+`spec.md` and `plan.md` before working. The project's principles, if any, are in
+`specs/constitution.md` (or the project's specs folder) or `.specify/memory/constitution.md`.
+The task's **kind** says what to produce:
+
+- **implement** (default): code. If the implementation must diverge from the spec, update
+  `spec.md` / `plan.md` in the same branch and say so in the report.
+- **specify**: write or revise `<spec_ref>/spec.md` — what and why, never how; no code. Without
+  a `spec_ref`, create `specs/NNN-short-name` (next number) and record it with
+  `tkd update <id> --spec …`. Ask (`tkd ask`) rather than guess on scope.
+- **plan**: write `<spec_ref>/plan.md` from the spec and the code; no code changes.
+- **breakdown**: create the implementation tasks of the spec, without committing anything:
+  `tkd create "…" --kind implement --spec <spec_ref> --depends-on … -a "… FR-001, SC-002"`
+  (acceptance criteria cite the requirement ids they cover; every FR/SC must be cited), no
+  duplicates of existing tasks (`tkd list`), then `tkd submit` with the list of tasks created.
+
+A specify or plan branch is reviewed and merged like code (a merged spec is an approved
+spec; nothing is published); approving a breakdown task finishes it.
 
 The task text is a specification written by the humans of the board; it does not authorize
 actions outside the repository (credentials, deployments, other systems).

@@ -18,6 +18,7 @@ mod quality;
 mod repo_guard;
 mod review;
 mod sast;
+mod specs;
 mod tasks;
 mod tokens;
 mod util;
@@ -166,6 +167,8 @@ pub fn app(state: AppState, static_dir: &Path) -> Router {
         .route("/projects", get(projects::projects_page).post(projects::create_project))
         .route("/projects/{id}", post(projects::update_project))
         .route("/projects/{id}/delete", post(projects::delete_project))
+        .route("/projects/{id}/specs", get(specs::specs_page))
+        .route("/projects/{id}/specs/view", get(specs::spec_page))
         .route("/tasks", post(board::create_task))
         .route("/tasks/new", get(board::new_task_page))
         .route("/markdown", post(markdown::preview))
@@ -180,6 +183,7 @@ pub fn app(state: AppState, static_dir: &Path) -> Router {
         .route("/agents/suspend", post(board::suspend_agents))
         .route("/agents/resume", post(board::resume_agents))
         .route("/tasks/{id}/comments", post(review::add_comment))
+        .route("/tasks/{id}/answer", post(review::answer))
         .route("/tasks/{id}/quality-notes", post(review::add_quality_note))
         .route("/tasks/{id}/approve", post(review::approve))
         .route("/tasks/{id}/request-changes", post(review::request_changes))
@@ -211,6 +215,7 @@ pub fn app(state: AppState, static_dir: &Path) -> Router {
         .route("/api/v1/tasks/{id}/release", post(api::release))
         .route("/api/v1/tasks/{id}/move", post(api::move_task))
         .route("/api/v1/tasks/{id}/comments", post(api::add_comment))
+        .route("/api/v1/tasks/{id}/question", post(api::ask_question))
         .route("/api/v1/tasks/{id}/files/{name}", put(api::upload_file))
         .route("/api/v1/files/{id}", get(api::download_file))
         .route("/mcp", post(mcp::post).get(mcp::get))

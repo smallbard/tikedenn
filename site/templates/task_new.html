@@ -29,7 +29,15 @@
     <label>Depends on (task ids)
       <input name="depends_on" placeholder="e.g. 12, 15">
     </label>
+    <label>Kind
+      <select name="kind" title="What the agent produces">
+        {% for (value, label) in kinds %}
+        <option value="{{ value }}" {% if self.is_kind(value) %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
   </div>
+  <input name="spec_ref" value="{{ spec_ref }}" placeholder="Spec folder in the repository (optional — e.g. specs/001-export-csv)" maxlength="200" class="grow">
   <input name="branch" placeholder="Git branch (optional — agents create task/<id>-… if empty)" maxlength="200" class="grow">
   <textarea name="description" rows="6" placeholder="Description / full specification (what the agent must do)"></textarea>
   <textarea name="acceptance" rows="3" placeholder="Acceptance criteria (what the review will check)"></textarea>

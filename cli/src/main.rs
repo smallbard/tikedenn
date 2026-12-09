@@ -105,6 +105,13 @@ enum Cmd {
         #[arg(short, long)]
         message: String,
     },
+    /// Ask a blocking question on your task (in progress): it goes back to todo and no
+    /// agent takes it again until a human answers ("-" reads stdin). Stop working on it.
+    Ask {
+        id: i64,
+        #[arg(short, long)]
+        message: String,
+    },
     /// Add a note to the task log ("-" reads stdin).
     Comment {
         id: i64,
@@ -116,6 +123,7 @@ enum Cmd {
     /// Propose a new task (created in draft).
     Create {
         title: String,
+        /// Description ("-" reads stdin).
         #[arg(short, long, default_value = "")]
         description: String,
         #[arg(short, long, default_value = "")]
@@ -128,6 +136,12 @@ enum Cmd {
         /// Ids of tasks this one depends on (e.g. --depends-on 12,15).
         #[arg(long, value_delimiter = ',')]
         depends_on: Vec<i64>,
+        /// implement (default), specify, plan or breakdown.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Spec folder in the project's repository (e.g. specs/001-export-csv).
+        #[arg(long, default_value = "")]
+        spec: String,
     },
     /// Update a task: only the given fields change.
     Update {
@@ -151,6 +165,12 @@ enum Cmd {
         /// Replaces all dependencies, e.g. --depends-on 12,15 ("" = none).
         #[arg(long)]
         depends_on: Option<String>,
+        /// implement, specify, plan or breakdown.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Spec folder in the project's repository ("" = none).
+        #[arg(long)]
+        spec: Option<String>,
     },
     /// Attach a file to a task.
     Attach { id: i64, file: PathBuf },
@@ -420,6 +440,14 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
             client.comment(id, &message(&m)?, "comment")?;
             println!("Comment added to #{id}.");
         }
+        Cmd::Ask { id, message: m } => {
+            let question = message(&m)?;
+            if question.trim().is_empty() {
+                bail!("The question is empty.");
+            }
+            client.ask(id, &question)?;
+            println!("Question asked on #{id}: the task is back in todo until a human answers. Stop working on it now.");
+        }
         Cmd::Branch { id, name } => {
             // Le serveur refuse aussi ; vérifié ici pour un message clair.
             if let Some(base) = task_base_branch(&client.task(id)?, &name) {
@@ -437,16 +465,18 @@ fn run_api(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
 /// fichiers ou lancent le worker.
 fn run_edit(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
     match cmd {
-        Cmd::Create { title, description, acceptance, project, priority, depends_on } => {
+        Cmd::Create { title, description, acceptance, project, priority, depends_on, kind, spec } => {
             let project = project.or_else(|| current_project(client).map(|p| p.name));
             let c = CreateTask {
                 title,
-                description,
+                description: message(&description)?,
                 acceptance,
                 project,
                 priority,
                 branch: String::new(),
                 depends_on,
+                kind,
+                spec_ref: spec,
             };
             let t = client.create(&c)?;
             if json {
@@ -455,7 +485,7 @@ fn run_edit(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
                 println!("Created #{} in draft.", t.summary.id);
             }
         }
-        Cmd::Update { id, title, description, acceptance, project, priority, branch, depends_on } => {
+        Cmd::Update { id, title, description, acceptance, project, priority, branch, depends_on, kind, spec } => {
             let p = PatchTask {
                 title,
                 description: description.as_deref().map(message).transpose()?,
@@ -464,6 +494,8 @@ fn run_edit(cmd: Cmd, cfg: &Config, client: &Client, json: bool) -> Result<()> {
                 priority,
                 branch,
                 depends_on: depends_on.as_deref().map(parse_ids).transpose()?,
+                kind,
+                spec_ref: spec,
             };
             let t = client.update(id, &p)?;
             if json {

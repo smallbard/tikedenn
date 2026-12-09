@@ -10,7 +10,7 @@ use crate::workflow::{self, Actor, CLAIM_ACTIVE_SQL, STATE_SEQ_SQL};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
 use tikedenn_common::api::{LogEntry, TaskDetail, TaskSummary};
-use tikedenn_common::{is_base_branch, priority_label, NO_AGENT, PRIORITIES};
+use tikedenn_common::{is_base_branch, is_valid_repo_path, is_valid_task_kind, priority_label, NO_AGENT, PRIORITIES, TASK_KINDS};
 
 /// Un état du tableau (valeur en BDD + libellé affiché).
 pub struct Status {
@@ -55,6 +55,12 @@ pub struct TaskRow {
     pub description: String,
     /// Critères d'acceptation (ce que la revue vérifiera).
     pub acceptance: String,
+    /// Nature de la tâche (implement, specify, plan, breakdown).
+    pub kind: String,
+    /// Dossier de la spec dans le dépôt du projet ('' = aucune).
+    pub spec_ref: String,
+    /// Question d'un agent en attente d'une réponse humaine.
+    pub awaiting_answer: bool,
     /// Première ligne de la description, pour l'affichage compact de la carte.
     pub description_preview: String,
     /// Détenteur de la prise en charge (« utilisateur/agent »), même expirée.
@@ -120,6 +126,31 @@ impl TaskRow {
         crate::markdown::render(&self.acceptance)
     }
 
+    /// La tâche a-t-elle le type `k` (liste déroulante) ?
+    pub fn is_kind(&self, k: &&str) -> bool {
+        self.kind == *k
+    }
+
+    /// Libellé du type pour les cartes ('' pour implement : pas de badge).
+    pub fn kind_badge(&self) -> &'static str {
+        kind_badge(&self.kind)
+    }
+
+    /// Dernière question posée par un agent (en attente de réponse).
+    pub fn pending_question(&self) -> Option<&LogEntry> {
+        if !self.awaiting_answer {
+            return None;
+        }
+        self.log.iter().rev().find(|l| l.kind == "question")
+    }
+
+    /// Lien vers la page de la spec rattachée (projet requis).
+    pub fn spec_url(&self) -> Option<String> {
+        let p = self.project.as_ref()?;
+        (!self.spec_ref.is_empty())
+            .then(|| format!("/projects/{}/specs/view?path={}", p.id, crate::util::urlencode(&self.spec_ref)))
+    }
+
     /// Dernier rapport d'agent (résumé soumis à la revue).
     pub fn last_report(&self) -> Option<&LogEntry> {
         self.log.iter().rev().find(|l| l.kind == "report")
@@ -139,6 +170,9 @@ impl TaskRow {
             claim_active: self.claim_active,
             blocked_by: self.blocked_by.clone(),
             updated_at: self.updated_at.clone(),
+            kind: self.kind.clone(),
+            spec_ref: self.spec_ref.clone(),
+            awaiting_answer: self.awaiting_answer,
         }
     }
 
@@ -167,6 +201,24 @@ impl TaskRow {
     }
 }
 
+/// Types de tâche proposés dans les formulaires (valeur, libellé).
+pub const KIND_CHOICES: [(&str, &str); 4] = [
+    ("implement", "Implement (code)"),
+    ("specify", "Specify (write spec.md)"),
+    ("plan", "Plan (write plan.md)"),
+    ("breakdown", "Break down (create tasks)"),
+];
+
+/// Badge d'un type de tâche sur les cartes ('' pour implement).
+pub fn kind_badge(kind: &str) -> &'static str {
+    match kind {
+        "specify" => "📝 spec",
+        "plan" => "🧭 plan",
+        "breakdown" => "🧩 breakdown",
+        _ => "",
+    }
+}
+
 fn join_ids(ids: &[i64], sep: &str) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(sep)
 }
@@ -185,7 +237,8 @@ fn task_select(full: bool) -> String {
     format!(
         "SELECT t.id AS id, t.status AS status, t.priority AS priority, t.branch AS branch,
                 t.approved_sha AS approved_sha, t.title AS title, {description} AS description,
-                t.acceptance AS acceptance, t.claimed_by AS claimed_by, t.claimed_until AS claimed_until,
+                t.acceptance AS acceptance, t.kind AS kind, t.spec_ref AS spec_ref,
+                t.awaiting_answer AS awaiting_answer, t.claimed_by AS claimed_by, t.claimed_until AS claimed_until,
                 {CLAIM_ACTIVE_SQL} AS claim_active,
                 (SELECT group_concat(depends_on) FROM task_deps WHERE task_id = t.id) AS depends_on,
                 (SELECT group_concat(d.depends_on) FROM task_deps d JOIN tasks o ON o.id = d.depends_on
@@ -193,7 +246,7 @@ fn task_select(full: bool) -> String {
                 u.username AS created_by, t.created_at AS created_at, t.updated_at AS updated_at, {STATE_SEQ_SQL} AS state_seq,
                 p.id AS project_id, p.name AS project_name, p.git_repo AS project_git_repo,
                 p.default_branch AS project_default_branch, p.publish_name AS project_publish_name,
-                p.agent AS project_agent
+                p.agent AS project_agent, p.spec_dir AS project_spec_dir
          FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
          LEFT JOIN users u ON u.id = t.user_id"
     )
@@ -222,6 +275,7 @@ fn task_from_row(r: &rusqlite::Row, full: bool) -> rusqlite::Result<TaskRow> {
             publish_name: r.get("project_publish_name")?,
             token: String::new(),
             agent: r.get("project_agent")?,
+            spec_dir: r.get("project_spec_dir")?,
         }),
         None => None,
     };
@@ -238,6 +292,9 @@ fn task_from_row(r: &rusqlite::Row, full: bool) -> rusqlite::Result<TaskRow> {
         description_preview: first_line_preview(&description),
         description: if full { description } else { String::new() },
         acceptance: r.get("acceptance")?,
+        kind: r.get("kind")?,
+        spec_ref: r.get("spec_ref")?,
+        awaiting_answer: r.get("awaiting_answer")?,
         claimed_by: r.get("claimed_by")?,
         claimed_until: r.get("claimed_until")?,
         claim_active: r.get("claim_active")?,
@@ -494,6 +551,31 @@ pub struct ValidTask {
     pub priority: i64,
     pub branch: String,
     pub depends_on: Vec<i64>,
+    pub kind: String,
+    pub spec_ref: String,
+}
+
+/// Type et spec d'une tâche, validés et normalisés (`kind` vide =
+/// implement ; slashs de début et de fin retirés du chemin de la spec).
+pub fn validate_spec_fields(kind: &str, spec_ref: &str) -> Result<(String, String), String> {
+    let kind = match kind.trim() {
+        "" => tikedenn_common::DEFAULT_KIND,
+        k => k,
+    };
+    if !is_valid_task_kind(kind) {
+        return Err(format!("Unknown task kind '{kind}' (expected one of: {}).", TASK_KINDS.join(", ")));
+    }
+    let spec_ref = spec_ref.trim().trim_matches('/');
+    if !is_valid_repo_path(spec_ref) {
+        return Err(
+            "Invalid spec path: a folder of the repository such as specs/001-export-csv (letters, digits, '-', '_', '.')."
+                .into(),
+        );
+    }
+    if kind != "implement" && kind != "specify" && spec_ref.is_empty() {
+        return Err(format!("A {kind} task needs the spec it works on (e.g. specs/001-export-csv)."));
+    }
+    Ok((kind.to_string(), spec_ref.to_string()))
 }
 
 /// Champs normalisés par [`validate_task`] : titre, projet, branche.
@@ -551,8 +633,8 @@ pub fn insert_task(conn: &Connection, actor: &Actor, t: &ValidTask, status: &str
 
 fn insert_task_tx(conn: &Connection, actor: &Actor, t: &ValidTask, status: &str) -> rusqlite::Result<i64> {
     conn.execute(
-        "INSERT INTO tasks (user_id, project_id, status, priority, branch, title, description, acceptance)
-         VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO tasks (user_id, project_id, status, priority, branch, title, description, acceptance, kind, spec_ref)
+         VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7, ?9, ?10)",
         rusqlite::params![
             actor.user().id,
             t.project_id,
@@ -561,7 +643,9 @@ fn insert_task_tx(conn: &Connection, actor: &Actor, t: &ValidTask, status: &str)
             t.title,
             t.description,
             t.acceptance,
-            status
+            status,
+            t.kind,
+            t.spec_ref
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -574,7 +658,7 @@ fn insert_task_tx(conn: &Connection, actor: &Actor, t: &ValidTask, status: &str)
 pub fn current_fields(conn: &Connection, id: i64) -> rusqlite::Result<Option<ValidTask>> {
     let Some(mut t) = conn
         .query_row(
-            "SELECT title, description, acceptance, project_id, priority, branch FROM tasks WHERE id = ?1",
+            "SELECT title, description, acceptance, project_id, priority, branch, kind, spec_ref FROM tasks WHERE id = ?1",
             [id],
             |r| {
                 Ok(ValidTask {
@@ -585,6 +669,8 @@ pub fn current_fields(conn: &Connection, id: i64) -> rusqlite::Result<Option<Val
                     priority: r.get("priority")?,
                     branch: r.get("branch")?,
                     depends_on: vec![],
+                    kind: r.get("kind")?,
+                    spec_ref: r.get("spec_ref")?,
                 })
             },
         )
@@ -622,6 +708,8 @@ pub fn apply_task_changes(
         ("project", new.project_id != old.project_id),
         ("priority", new.priority != old.priority),
         ("dependencies", normalize_deps(&new.depends_on) != normalize_deps(&old.depends_on)),
+        ("kind", new.kind != old.kind),
+        ("spec", new.spec_ref != old.spec_ref),
     ] {
         if differs {
             changed.push(name);
@@ -633,10 +721,20 @@ pub fn apply_task_changes(
     }
     conn.execute(
         "UPDATE tasks SET title = ?1, description = ?2, acceptance = ?3, project_id = ?4,
-                priority = ?5, branch = ?6, updated_at = datetime('now'),
+                priority = ?5, branch = ?6, kind = ?8, spec_ref = ?9, updated_at = datetime('now'),
                 approved_sha = CASE WHEN branch = ?6 THEN approved_sha ELSE '' END
          WHERE id = ?7",
-        rusqlite::params![new.title, new.description, new.acceptance, new.project_id, new.priority, new.branch, id],
+        rusqlite::params![
+            new.title,
+            new.description,
+            new.acceptance,
+            new.project_id,
+            new.priority,
+            new.branch,
+            id,
+            new.kind,
+            new.spec_ref
+        ],
     )?;
     if changed.contains(&"dependencies") {
         save_deps(conn, id, &new.depends_on)?;
@@ -664,6 +762,16 @@ mod tests {
         for bad in ["", "-x", ".x", "/x", "x/", "a..b", "a b", "a~1", "a:b", too_long.as_str()] {
             assert!(!is_safe_branch(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn spec_fields_are_validated() {
+        assert_eq!(validate_spec_fields("", ""), Ok(("implement".into(), String::new())));
+        assert_eq!(validate_spec_fields(" plan ", "/specs/001-a/"), Ok(("plan".into(), "specs/001-a".into())));
+        assert_eq!(validate_spec_fields("specify", ""), Ok(("specify".into(), String::new())));
+        assert!(validate_spec_fields("breakdown", "").unwrap_err().contains("needs the spec"));
+        assert!(validate_spec_fields("deploy", "").is_err());
+        assert!(validate_spec_fields("implement", "../etc").is_err());
     }
 
     #[test]

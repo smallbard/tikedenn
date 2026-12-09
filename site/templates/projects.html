@@ -10,6 +10,7 @@
   <input name="git_token" type="password" placeholder="Your git token for private repo (optional)" autocomplete="new-password" maxlength="256" class="grow">
   <input name="default_branch" placeholder="Base branch (default: main)" maxlength="200">
   <input name="publish_name" placeholder="publish name (optional)" maxlength="64">
+  <input name="spec_dir" placeholder="Specs folder (default: specs)" maxlength="200">
   <select name="agent" title="Agent run by the worker on this project's tasks">
     {% for (value, label) in agents %}
     <option value="{{ value }}">Agent: {{ label }}</option>
@@ -27,6 +28,7 @@
     <div class="card-head">
       <strong class="grow">{{ p.name }}</strong>
       {% if !p.agent_badge().is_empty() %}<span class="tag agent-badge">{{ p.agent_badge() }}</span>{% endif %}
+      {% if !p.git_repo.is_empty() %}<a class="linklike" href="/projects/{{ p.id }}/specs">Specs</a>{% endif %}
       <small>{{ p.tasks }} task(s)</small>
     </div>
     {% if !p.git_repo.is_empty() %}
@@ -46,6 +48,7 @@
       <label class="field"><span>Git token</span><input name="git_token" type="password" placeholder="Leave empty to keep the current token" autocomplete="new-password" maxlength="256" class="grow"></label>
       <label class="field"><span>Base branch</span><input name="default_branch" value="{{ p.default_branch }}" placeholder="main (or master)" maxlength="200"></label>
       <label class="field" title="Deploy step: the worker runs `publish <name>` after merging an approved task"><span>Publish name</span><input name="publish_name" value="{{ p.publish_name }}" placeholder="none" maxlength="64"></label>
+      <label class="field" title="Folder of the specs in the repository (spec-driven work: specs/NNN-name/spec.md, plan.md)"><span>Specs folder</span><input name="spec_dir" value="{{ p.spec_dir }}" placeholder="specs" maxlength="200"></label>
       <label class="field" title="Agent run by the worker on this project's tasks; None = tasks for humans, never taken by agents"><span>Agent</span>
         <select name="agent">
           {% for (value, label) in agents %}

@@ -1,7 +1,7 @@
 //! Actions humaines sur le journal et la revue d'une tâche : commentaire,
 //! approbation (review → deploy au commit relu, le worker publie ensuite), demande de
 //! modifications (review → todo, un agent reprend la tâche avec le retour),
-//! libération d'une prise en charge.
+//! libération d'une prise en charge, réponse à la question d'un agent.
 
 use crate::auth::CurrentUser;
 use crate::board::{redirect_edit, wf_redirect};
@@ -57,6 +57,24 @@ pub async fn add_comment(
     });
     match logged {
         Ok(()) | Err(WfError::NotFound) => Ok(redirect_edit(id, f.filter, None)),
+        Err(e) => wf_redirect(id, f.filter, e),
+    }
+}
+
+/// Réponse d'un humain à la question bloquante d'un agent : consignée au
+/// journal, la tâche redevient disponible pour les agents.
+pub async fn answer(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+    Form(f): Form<CommentForm>,
+) -> AppResult {
+    let body = f.body.trim();
+    if body.is_empty() || too_long(body) {
+        return Ok(redirect_edit(id, f.filter, Some("An answer must be 1 to 20000 characters.")));
+    }
+    match workflow::answer_question(&*state.conn()?, &Actor::Human(user), id, body) {
+        Ok(()) => Ok(redirect_edit(id, f.filter, None)),
         Err(e) => wf_redirect(id, f.filter, e),
     }
 }

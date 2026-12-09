@@ -27,6 +27,8 @@ pub struct CurrentUser {
     pub is_admin: bool,
     /// Tâches en attente de revue (badge de la navigation).
     pub to_review: i64,
+    /// Questions d'agents en attente d'une réponse (badge de la navigation).
+    pub to_answer: i64,
     /// Jeton CSRF de la session (champ `_csrf` des formulaires, en-tête
     /// `X-CSRF-Token` des requêtes fetch/htmx ; voir csrf.rs).
     pub csrf: String,
@@ -112,8 +114,11 @@ fn load_current_user(conn: &Connection, key: &Key, token: &str) -> rusqlite::Res
     };
     let csrf = crate::csrf::token(key, token);
     conn.query_row(
-        "SELECT id, username, is_admin, (SELECT COUNT(*) FROM tasks WHERE status = 'review')
-         FROM users WHERE id = ?1",
+        &format!(
+            "SELECT id, username, is_admin, (SELECT COUNT(*) FROM tasks WHERE status = 'review'), ({})
+             FROM users WHERE id = ?1",
+            crate::workflow::AWAITING_ANSWER_SQL
+        ),
         [uid],
         |r| {
             Ok(CurrentUser {
@@ -121,6 +126,7 @@ fn load_current_user(conn: &Connection, key: &Key, token: &str) -> rusqlite::Res
                 username: r.get(1)?,
                 is_admin: r.get(2)?,
                 to_review: r.get(3)?,
+                to_answer: r.get(4)?,
                 csrf,
             })
         },

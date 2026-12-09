@@ -7,12 +7,31 @@
   {% if !task.branch.is_empty() %}
   <a class="linklike" href="/tasks/{{ task.id }}/diff">View branch diff</a>
   {% endif %}
+  {% if let Some(url) = task.spec_url() %}
+  <a class="linklike" href="{{ url }}">View spec</a>
+  {% endif %}
 </div>
 
 {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
 
 {% if task.status == "review" %}
 {% include "review_panel.html" %}
+{% endif %}
+
+{% if task.awaiting_answer %}
+<div class="question-box">
+  <h2>❓ Question from the agent</h2>
+  {% if let Some(q) = task.pending_question() %}
+  <p class="log-meta"><strong>{{ q.author }}</strong>{% if let Some(a) = q.agent %} <span class="agent">🤖 {{ a }}</span>{% endif %} · {{ q.created_at }} UTC</p>
+  <div class="log-body">{{ q.body }}</div>
+  {% endif %}
+  <p class="empty">No agent takes this task until a human answers. Your answer goes to the next agent's prompt; edit the description too if the specification itself must change.</p>
+  <form method="post" action="/tasks/{{ task.id }}/answer" class="comment-form">{% include "csrf_field.html" %}
+    <input type="hidden" name="filter" value="{{ filter }}">
+    <textarea name="body" rows="3" required placeholder="Your answer"></textarea>
+    <button type="submit">Answer</button>
+  </form>
+</div>
 {% endif %}
 
 {% if !task.claimed_by.is_empty() %}
@@ -39,6 +58,8 @@
   <input type="hidden" name="orig_priority" value="{{ task.priority }}">
   <input type="hidden" name="orig_branch" value="{{ task.branch }}">
   <input type="hidden" name="orig_depends_on" value="{{ task.depends_on_text() }}">
+  <input type="hidden" name="orig_kind" value="{{ task.kind }}">
+  <input type="hidden" name="orig_spec_ref" value="{{ task.spec_ref }}">
   <label>Title
     <input name="title" value="{{ task.title }}" required maxlength="200" autofocus>
   </label>
@@ -61,10 +82,22 @@
     <label>Depends on (task ids)
       <input name="depends_on" value="{{ task.depends_on_text() }}" placeholder="e.g. 12, 15">
     </label>
+    <label>Kind
+      <select name="kind" title="What the agent produces">
+        {% for (value, label) in kinds %}
+        <option value="{{ value }}" {% if task.is_kind(value) %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
   </div>
-  <label>Git branch (optional — agents create task/{{ task.id }}-… if empty)
-    <input name="branch" value="{{ task.branch }}" maxlength="200">
-  </label>
+  <div class="field-row">
+    <label class="grow">Git branch (optional — agents create task/{{ task.id }}-… if empty)
+      <input name="branch" value="{{ task.branch }}" maxlength="200">
+    </label>
+    <label class="grow">Spec folder in the repository (optional)
+      <input name="spec_ref" value="{{ task.spec_ref }}" placeholder="e.g. specs/001-export-csv" maxlength="200">
+    </label>
+  </div>
   <div class="md-field">
     <div class="md-head">
       <span class="md-label">Description / full specification</span>

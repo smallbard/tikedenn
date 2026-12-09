@@ -153,6 +153,70 @@ pub fn init_app_schema(conn: &Connection) -> anyhow::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 10 {
+        migrate_v10(conn)?;
+    }
+    Ok(())
+}
+
+/// v10 — spec-driven :
+/// - `tasks.kind` (implement, specify, plan, breakdown) et `tasks.spec_ref`
+///   (dossier de la spec dans le dépôt du projet, qui reste la source de
+///   vérité : la base n'en garde que la référence) ;
+/// - `tasks.awaiting_answer` : question bloquante d'un agent en attente
+///   d'une réponse humaine ;
+/// - `projects.spec_dir` : dossier des specs du dépôt ('' = `specs`) ;
+/// - journal : types `question` et `answer` (la contrainte CHECK impose de
+///   reconstruire `task_log`).
+fn migrate_v10(conn: &Connection) -> anyhow::Result<()> {
+    // Colonnes ajoutées seulement si absentes : la migration peut être
+    // rejouée (base restaurée avec un `user_version` antérieur).
+    let mut columns = String::new();
+    for (table, column, ddl) in [
+        (
+            "tasks",
+            "kind",
+            "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'implement'
+                 CHECK (kind IN ('implement','specify','plan','breakdown'));",
+        ),
+        ("tasks", "spec_ref", "ALTER TABLE tasks ADD COLUMN spec_ref TEXT NOT NULL DEFAULT '';"),
+        ("tasks", "awaiting_answer", "ALTER TABLE tasks ADD COLUMN awaiting_answer INTEGER NOT NULL DEFAULT 0;"),
+        ("projects", "spec_dir", "ALTER TABLE projects ADD COLUMN spec_dir TEXT NOT NULL DEFAULT '';"),
+    ] {
+        if !has_column(conn, table, column)? {
+            columns.push_str(ddl);
+            columns.push('\n');
+        }
+    }
+    conn.execute_batch(&format!(
+        r#"
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        {columns}
+        CREATE TABLE task_log_new (
+            id         INTEGER PRIMARY KEY,
+            task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            user_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            author     TEXT NOT NULL,
+            agent      TEXT NOT NULL DEFAULT '',
+            kind       TEXT NOT NULL
+                       CHECK (kind IN ('comment','report','review','move','claim','deploy','question','answer')),
+            body       TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            anchor     TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO task_log_new (id, task_id, user_id, author, agent, kind, body, created_at, anchor)
+            SELECT id, task_id, user_id, author, agent, kind, body, created_at, anchor FROM task_log;
+        DROP TABLE task_log;
+        ALTER TABLE task_log_new RENAME TO task_log;
+        CREATE INDEX idx_task_log_task ON task_log(task_id, id);
+        CREATE INDEX idx_task_log_task_kind ON task_log(task_id, kind, id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_spec ON tasks(project_id, spec_ref);
+        PRAGMA user_version = 10;
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+        "#,
+    ))?;
     Ok(())
 }
 
@@ -499,7 +563,7 @@ mod tests {
         init_app_schema(&conn).unwrap();
         let ddl = table_sql(&conn, "projects").unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 9);
+        assert_eq!(version(&conn), 10);
         assert_eq!(table_sql(&conn, "projects").unwrap(), ddl);
         assert!(!has_column(&conn, "projects", "git_token").unwrap());
     }
@@ -526,7 +590,7 @@ mod tests {
         )
         .unwrap();
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 9);
+        assert_eq!(version(&conn), 10);
         assert!(has_column(&conn, "users", "is_admin").unwrap());
         assert!(has_column(&conn, "tasks", "branch").unwrap());
         assert!(table_sql(&conn, "tasks").unwrap().contains("'review'"));
@@ -599,7 +663,7 @@ mod tests {
         .unwrap();
         assert!(!table_sql(&conn, "users").unwrap().contains("AUTOINCREMENT"));
         init_app_schema(&conn).unwrap();
-        assert_eq!(version(&conn), 9);
+        assert_eq!(version(&conn), 10);
         assert!(table_sql(&conn, "users").unwrap().contains("AUTOINCREMENT"));
         let admin: bool = conn.query_row("SELECT is_admin FROM users WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert!(admin);
@@ -621,6 +685,49 @@ mod tests {
         // L'id 2 (le plus grand, supprimé) n'est pas réattribué.
         conn.execute("INSERT INTO users (username, email, pass_hash) VALUES ('c', 'c@x', 'h')", []).unwrap();
         assert_eq!(conn.last_insert_rowid(), 3);
+    }
+
+    #[test]
+    fn v10_keeps_the_log_and_accepts_questions() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        init_app_schema(&conn).unwrap();
+        // Base en v9 : journal sans question/answer, tâches sans kind.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE task_log;
+             CREATE TABLE task_log (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                 user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, author TEXT NOT NULL,
+                 agent TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL
+                 CHECK (kind IN ('comment','report','review','move','claim','deploy')),
+                 body TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                 anchor TEXT NOT NULL DEFAULT '');
+             ALTER TABLE tasks DROP COLUMN kind;
+             DROP INDEX idx_tasks_spec;
+             ALTER TABLE tasks DROP COLUMN spec_ref;
+             ALTER TABLE tasks DROP COLUMN awaiting_answer;
+             ALTER TABLE projects DROP COLUMN spec_dir;
+             PRAGMA foreign_keys = ON;
+             PRAGMA user_version = 9;
+             INSERT INTO users (username, email, pass_hash) VALUES ('a', 'a@x', 'h');
+             INSERT INTO tasks (user_id, title) VALUES (1, 't');
+             INSERT INTO task_log (task_id, user_id, author, kind, body, anchor) VALUES (1, 1, 'a', 'comment', 'hello', 'x');",
+        )
+        .unwrap();
+        init_app_schema(&conn).unwrap();
+        assert_eq!(version(&conn), 10);
+        let kept: (String, String, String) = conn
+            .query_row("SELECT kind, body, anchor FROM task_log WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(kept, ("comment".into(), "hello".into(), "x".into()));
+        conn.execute("INSERT INTO task_log (task_id, author, kind) VALUES (1, 'a', 'question')", []).unwrap();
+        let kind: String = conn.query_row("SELECT kind FROM tasks WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "implement");
+        assert!(conn.execute("UPDATE tasks SET kind = 'deploy' WHERE id = 1", []).is_err());
+        // La cascade de la clé étrangère vise toujours `tasks`.
+        conn.execute("DELETE FROM tasks WHERE id = 1", []).unwrap();
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM task_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

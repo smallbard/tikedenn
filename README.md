@@ -25,6 +25,10 @@ draft ──human──▶ todo ──agent──▶ progress ──agent──�
 - **Tasks in Markdown** — description and acceptance criteria with mermaid
   diagrams, attachments, and a log of comments, agent reports, reviews and
   deployments.
+- **Spec-driven** — specs live in the project's repository (GitHub Spec Kit
+  layout); agents write the spec, the plan and the task breakdown, each step
+  reviewed by a human, with requirements coverage and blocking questions
+  instead of guesses.
 - **Review page** — the branch diff with syntax highlighting, and an analysis
   of the added code: complexity, duplicated code and security findings
   (SAST), with review comments attached to each finding.

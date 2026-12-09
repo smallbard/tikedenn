@@ -98,6 +98,31 @@ impl TaskDiffTemplate {
     pub fn short_head(&self) -> &str {
         self.head_sha.get(..12).unwrap_or(&self.head_sha)
     }
+
+    /// Fichiers du diff sous le dossier de la spec de la tâche (index dans
+    /// `files`, chemin) : à relire en premier.
+    pub fn spec_files(&self) -> Vec<(usize, &str)> {
+        let spec = self.task.spec_ref.trim_end_matches('/');
+        if spec.is_empty() {
+            return vec![];
+        }
+        let prefix = format!("{spec}/");
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.path.starts_with(&prefix))
+            .map(|(i, f)| (i, f.path.as_str()))
+            .collect()
+    }
+
+    /// Une tâche specify / plan dont la branche ne touche pas sa spec : son
+    /// livrable manque.
+    pub fn spec_missing(&self) -> bool {
+        matches!(self.task.kind.as_str(), "specify" | "plan")
+            && !self.task.spec_ref.is_empty()
+            && !self.files.is_empty()
+            && self.spec_files().is_empty()
+    }
 }
 
 /// Trouve la première ref existante parmi `pairs` (nom affiché, ref) et renvoie
@@ -578,6 +603,33 @@ pub fn branch_head(project_id: i64, repo_url: &str, branch: &str, token: &str) -
     Ok(head.id().to_string())
 }
 
+/// Clone en cache du projet, mis à jour (fetch), pour lire des fichiers du
+/// dépôt (page des specs) : mêmes contrôles (SSRF, https) et même verrou que
+/// le diff. Les objets lus ensuite ne sont jamais supprimés par un fetch
+/// concurrent (voir `project_lock`).
+pub fn fetch_project_repo(project_id: i64, repo_url: &str, token: &str) -> Result<Repository, DiffError> {
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    fetch_cache(project_id, repo_url, token, None)
+}
+
+/// Branche de base du clone en cache : `base_pref`, ou main puis master.
+/// Renvoie son nom et son commit.
+pub fn base_commit<'r>(repo: &'r Repository, base_pref: &str) -> Option<(String, git2::Commit<'r>)> {
+    let preferred = format!("refs/remotes/origin/{base_pref}");
+    let bases: Vec<(&str, &str)> = if base_pref.is_empty() {
+        vec![("main", "refs/remotes/origin/main"), ("master", "refs/remotes/origin/master")]
+    } else {
+        vec![(base_pref, preferred.as_str())]
+    };
+    find_commit_named(repo, &bases)
+}
+
+/// Commit d'une branche du dépôt distant dans le clone en cache.
+pub fn branch_commit<'r>(repo: &'r Repository, branch: &str) -> Option<git2::Commit<'r>> {
+    find_commit_named(repo, &[(branch, &format!("refs/remotes/origin/{branch}"))]).map(|(_, c)| c)
+}
+
 fn branch_missing(branch: &str) -> DiffError {
     DiffError::new(
         StatusCode::NOT_FOUND,
@@ -600,14 +652,8 @@ fn fetch_and_resolve(
     progress.set(Stage::Fetching, 0.0);
     let repo = fetch_cache(*project_id, repo_url, token, Some(progress))?;
     progress.check()?;
-    let preferred = format!("refs/remotes/origin/{base_pref}");
-    let bases: Vec<(&str, &str)> = if base_pref.is_empty() {
-        vec![("main", "refs/remotes/origin/main"), ("master", "refs/remotes/origin/master")]
-    } else {
-        vec![(base_pref, preferred.as_str())]
-    };
     let (base, base_oid, head_oid) = {
-        let (base, base_commit) = find_commit_named(&repo, &bases).ok_or_else(|| {
+        let (base, base_commit) = base_commit(&repo, base_pref).ok_or_else(|| {
             DiffError::new(
                 StatusCode::NOT_FOUND,
                 if base_pref.is_empty() {
@@ -617,8 +663,7 @@ fn fetch_and_resolve(
                 },
             )
         })?;
-        let (_, head_commit) = find_commit_named(&repo, &[(branch, &format!("refs/remotes/origin/{branch}"))])
-            .ok_or_else(|| branch_missing(branch))?;
+        let head_commit = branch_commit(&repo, branch).ok_or_else(|| branch_missing(branch))?;
         // Point de divergence : les commits arrivés sur la base depuis ne
         // polluent pas le diff.
         let base_oid = repo.merge_base(base_commit.id(), head_commit.id()).unwrap_or(base_commit.id());

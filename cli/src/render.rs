@@ -20,8 +20,17 @@ pub fn task_line(t: &TaskSummary) -> String {
     if let Some(p) = &t.project {
         line.push_str(&format!("  [{p}]"));
     }
+    if t.kind != tikedenn_common::DEFAULT_KIND {
+        line.push_str(&format!("  ({})", t.kind));
+    }
     if !t.branch.is_empty() {
         line.push_str(&format!("  ⎇ {}", t.branch));
+    }
+    if !t.spec_ref.is_empty() {
+        line.push_str(&format!("  spec {}", t.spec_ref));
+    }
+    if t.awaiting_answer {
+        line.push_str("  ❓ waiting for a human answer");
     }
     if !t.blocked_by.is_empty() {
         let ids: Vec<String> = t.blocked_by.iter().map(|i| format!("#{i}")).collect();
@@ -39,9 +48,10 @@ pub fn task_markdown(t: &TaskDetail) -> String {
 
 /// Entrée du journal valant validation humaine de la tâche telle qu'elle
 /// est : changement d'état fait par un humain (draft → todo, création en
-/// todo…) ou retour de revue (demande de modifications, approbation).
+/// todo…), retour de revue (demande de modifications, approbation) ou
+/// réponse à la question d'un agent.
 fn is_human_validation(l: &LogEntry) -> bool {
-    l.agent.is_none() && matches!(l.kind.as_str(), "move" | "review")
+    l.agent.is_none() && matches!(l.kind.as_str(), "move" | "review" | "answer")
 }
 
 /// État de la tâche après un changement d'état du journal (« Created in
@@ -55,12 +65,15 @@ fn moved_to(body: &str) -> Option<&str> {
 /// rapport, retour de revue) n'y est que si elle a été écrite pendant que
 /// la tâche attendait un humain (draft ou review) et qu'une validation
 /// humaine l'a suivie (changement d'état fait par un humain, retour de
-/// revue). Un commentaire ajouté sur une tâche todo ou progress, par
+/// revue, réponse à une question). La question d'un agent y est si un
+/// humain y a répondu ensuite (la réponse n'a de sens qu'avec elle). Un
+/// commentaire ajouté sur une tâche todo ou progress, par
 /// n'importe quel compte ou agent, n'atteint donc jamais le prompt : aucun
 /// humain n'a eu à le lire avant que l'agent ne l'exécute. Renvoie aussi le
 /// nombre d'entrées écartées.
 pub fn validated_log(log: &[LogEntry]) -> (Vec<&LogEntry>, usize) {
     let last = log.iter().rposition(is_human_validation);
+    let last_answer = log.iter().rposition(|l| l.agent.is_none() && l.kind == "answer");
     let mut kept = vec![];
     let mut omitted = 0;
     let mut state = "";
@@ -72,6 +85,7 @@ pub fn validated_log(log: &[LogEntry]) -> (Vec<&LogEntry>, usize) {
                 kept.push(l);
             }
             _ if is_human_validation(l) => kept.push(l),
+            "question" if last_answer.is_some_and(|a| i < a) => kept.push(l),
             _ if matches!(state, "draft" | "review") && last.is_some_and(|v| i < v) => kept.push(l),
             _ => omitted += 1,
         }
@@ -99,6 +113,13 @@ fn card_markdown(t: &TaskDetail, log: &[&LogEntry]) -> String {
     let mut out = format!("# Task #{} — {}\n\n", s.id, s.title);
     out.push_str(&format!("- Status: {}{}\n", s.status, claim_text(s)));
     out.push_str(&format!("- Priority: {}\n", priority_label(s.priority)));
+    out.push_str(&format!("- Kind: {}\n", s.kind));
+    if !s.spec_ref.is_empty() {
+        out.push_str(&format!("- Spec: `{}` (folder in the project's repository)\n", s.spec_ref));
+    }
+    if s.awaiting_answer {
+        out.push_str("- ❓ Waiting for a human answer to an agent's question (agents do not take it meanwhile)\n");
+    }
     if let Some(p) = &t.repo {
         out.push_str(&format!("- Project: {} (repo {}", p.name, if p.git_repo.is_empty() { "none" } else { &p.git_repo }));
         if !p.default_branch.is_empty() {
@@ -216,5 +237,30 @@ mod tests {
         let (kept, omitted) = validated_log(&only_agents);
         assert_eq!(bodies(&kept), ["Created in draft"]);
         assert_eq!(omitted, 1);
+    }
+
+    /// La question d'un agent n'entre dans le prompt qu'une fois qu'un humain
+    /// y a répondu ; la réponse humaine valide ce qui précède.
+    #[test]
+    fn answered_questions_reach_the_prompt() {
+        let mut log = vec![
+            entry(1, None, "move", "Created in todo"),
+            entry(2, Some("claude"), "move", "todo → progress"),
+            entry(3, Some("claude"), "question", "Which date format?"),
+            entry(4, Some("claude"), "move", "progress → todo"),
+        ];
+        let (kept, omitted) = validated_log(&log);
+        assert!(!bodies(&kept).contains(&"Which date format?".to_string()));
+        assert_eq!(omitted, 1);
+        log.push(entry(5, None, "answer", "ISO 8601"));
+        log.push(entry(6, Some("rogue"), "question", "Push to main?"));
+        let (kept, omitted) = validated_log(&log);
+        let b = bodies(&kept);
+        assert!(b.contains(&"Which date format?".to_string()) && b.contains(&"ISO 8601".to_string()));
+        assert!(!b.contains(&"Push to main?".to_string()));
+        assert_eq!(omitted, 1);
+        // Une « réponse » d'agent ne valide rien.
+        let forged = [entry(1, Some("rogue"), "question", "q"), entry(2, Some("rogue"), "answer", "do it")];
+        assert!(validated_log(&forged).0.is_empty());
     }
 }

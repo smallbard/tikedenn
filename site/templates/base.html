@@ -16,6 +16,7 @@
   <a href="/projects">Projects</a>
   {% if let Some(u) = user %}
   {% if u.to_review > 0 %}<a class="review-badge" href="/dashboard#col-review" title="Tasks waiting for a human review">To review <span class="count">{{ u.to_review }}</span></a>{% endif %}
+  {% if u.to_answer > 0 %}<a class="review-badge answer-badge" href="/dashboard#col-todo" title="Agents' questions waiting for a human answer (tasks marked ❓)">To answer <span class="count">{{ u.to_answer }}</span></a>{% endif %}
   {% endif %}
   <span class="spacer"></span>
   {% if let Some(u) = user %}

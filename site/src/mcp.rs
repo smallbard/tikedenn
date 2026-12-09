@@ -16,7 +16,7 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use tikedenn_common::api::{Claim, ClaimNext, CreateTask, MoveTask, NewComment, PatchTask, Release};
+use tikedenn_common::api::{Claim, ClaimNext, CreateTask, MoveTask, NewComment, PatchTask, Question, Release};
 
 const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -25,12 +25,20 @@ const INSTRUCTIONS: &str = "Tikedenn is the shared kanban board where humans que
 to take a 'todo' task, read its description, acceptance criteria and log (review feedback from a previous \
 round is in the log), work on the task's git branch (set_branch if empty, e.g. task/<id>-<slug>), push the \
 branch, then submit_for_review with a summary of what changed and how it was tested. Never merge into the \
-base branch yourself: a human reviews and approves, then the deploy worker merges and publishes. If blocked, \
-submit_for_review with a note starting with 'BLOCKED:' and your question.";
+base branch yourself: a human reviews and approves, then the deploy worker merges and publishes. If the \
+specification is ambiguous, call ask_question instead of guessing (the task goes back to todo until a human answers), \
+then stop. Spec-driven work: a task's `kind` says what to produce — implement (code), specify (write \
+<spec_ref>/spec.md), plan (write <spec_ref>/plan.md), breakdown (create the implementation tasks of a spec with \
+create_task, kind implement, same spec_ref, citing the requirement ids FR-xxx / SC-xxx / USn they cover). The spec \
+lives in the project's repository under `spec_ref`: read spec.md and plan.md there before working on such a task.";
 
 /// Outils exposés : (nom, description, schéma des arguments, écriture ?).
 fn tools() -> Vec<(&'static str, &'static str, Value, bool)> {
     let id = json!({"type": "integer", "description": "Task id"});
+    let kind = json!({"type": "string", "enum": tikedenn_common::TASK_KINDS,
+                      "description": "implement (code, default), specify (write spec.md), plan (write plan.md), breakdown (create the tasks of a spec)"});
+    let spec_ref = json!({"type": "string",
+                          "description": "Folder of the spec in the project's repository, e.g. specs/001-export-csv (empty = none)"});
     vec![
         ("list_projects", "List projects (optionally the one whose git repository matches `repo`).",
          json!({"type": "object", "properties": {"repo": {"type": "string", "description": "Git remote URL (https, ssh or scp form)"}}}), false),
@@ -52,12 +60,15 @@ fn tools() -> Vec<(&'static str, &'static str, Value, bool)> {
              "project": {"type": "string", "description": "Project id or name; empty = no project"},
              "priority": {"type": "integer", "description": "0 low, 1 normal, 2 high, 3 urgent"},
              "branch": {"type": "string"},
-             "depends_on": {"type": "array", "items": {"type": "integer"}, "description": "Replaces all dependencies (empty = none)"}},
+             "depends_on": {"type": "array", "items": {"type": "integer"}, "description": "Replaces all dependencies (empty = none)"},
+             "kind": kind.clone(), "spec_ref": spec_ref.clone()},
              "required": ["id"]}), true),
         ("add_comment", "Add a note to the task log (progress note, question…).",
          json!({"type": "object", "properties": {"id": id, "body": {"type": "string"}}, "required": ["id", "body"]}), true),
         ("submit_for_review", "Move your task to review with a report: what changed, how it was tested, open questions. The branch must be pushed first.",
          json!({"type": "object", "properties": {"id": id, "report": {"type": "string"}}, "required": ["id", "report"]}), true),
+        ("ask_question", "Ask a blocking question on the task you hold (in progress): the task goes back to todo and no agent takes it again until a human answers in the task log. Stop working on the task after asking.",
+         json!({"type": "object", "properties": {"id": id, "question": {"type": "string"}}, "required": ["id", "question"]}), true),
         ("release_task", "Give a claimed task back (back to todo) with an explanation.",
          json!({"type": "object", "properties": {"id": id, "note": {"type": "string"}}, "required": ["id"]}), true),
         ("create_task", "Propose a follow-up task (created in draft; a human decides whether it becomes todo).",
@@ -66,7 +77,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value, bool)> {
              "project": {"type": "string", "description": "Project id or name"},
              "priority": {"type": "integer", "description": "0 low, 1 normal, 2 high, 3 urgent"},
              "depends_on": {"type": "array", "items": {"type": "integer"},
-                            "description": "Ids of tasks that must be done before this one can be claimed"}}, "required": ["title"]}), true),
+                            "description": "Ids of tasks that must be done before this one can be claimed"},
+             "kind": kind, "spec_ref": spec_ref}, "required": ["title"]}), true),
     ]
 }
 
@@ -109,6 +121,10 @@ fn call_tool(state: &AppState, actor: &Actor, name: &str, args: &Value) -> Resul
         "submit_for_review" => {
             let m = MoveTask { status: "review".into(), note: arg_str(args, "report").map(String::from) };
             to_value(api::op_move(conn, actor, arg_id(args)?, &m))
+        }
+        "ask_question" => {
+            let q = Question { body: arg_str(args, "question").unwrap_or_default().into() };
+            to_value(api::op_ask(conn, actor, arg_id(args)?, &q))
         }
         "release_task" => {
             let r = Release { status: Some("todo".into()), note: arg_str(args, "note").map(String::from) };

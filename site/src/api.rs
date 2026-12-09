@@ -19,7 +19,7 @@ use axum::{
 use rusqlite::Connection;
 use serde::Deserialize;
 use tikedenn_common::api::{
-    ApiErrorBody, Claim, ClaimNext, CreateTask, Me, MoveTask, NewComment, PatchTask, Project, Release,
+    ApiErrorBody, Claim, ClaimNext, CreateTask, Me, MoveTask, NewComment, PatchTask, Project, Question, Release,
     TaskDetail, TaskSummary,
 };
 use tikedenn_common::{is_valid_status, normalize_repo_url, DEFAULT_PRIORITY};
@@ -150,6 +150,8 @@ fn create_task_tx(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiResult
     let deps = tasks::normalize_deps(&c.depends_on);
     let (title, project_id, branch) =
         tasks::validate_task(conn, 0, &c.title, project, priority, &c.branch, &deps)?.map_err(ApiError::invalid)?;
+    let (kind, spec_ref) =
+        tasks::validate_spec_fields(c.kind.as_deref().unwrap_or(""), &c.spec_ref).map_err(ApiError::invalid)?;
     let id = insert_task(
         conn,
         actor,
@@ -161,6 +163,8 @@ fn create_task_tx(conn: &Connection, actor: &Actor, c: &CreateTask) -> ApiResult
             priority,
             branch,
             depends_on: deps,
+            kind,
+            spec_ref,
         },
         "draft",
     )?;
@@ -198,6 +202,11 @@ fn patch_task_tx(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> Ap
         tasks::validate_task(conn, id, title, project, priority, branch, &deps)?.map_err(ApiError::invalid)?;
     let description = p.description.as_deref().map_or(task.description.clone(), |d| d.trim().to_string());
     let acceptance = p.acceptance.as_deref().map_or(task.acceptance.clone(), |a| a.trim().to_string());
+    let (kind, spec_ref) = tasks::validate_spec_fields(
+        p.kind.as_deref().unwrap_or(&task.summary.kind),
+        p.spec_ref.as_deref().unwrap_or(&task.summary.spec_ref),
+    )
+    .map_err(ApiError::invalid)?;
 
     let old = ValidTask {
         title: task.summary.title.clone(),
@@ -207,11 +216,28 @@ fn patch_task_tx(conn: &Connection, actor: &Actor, id: i64, p: &PatchTask) -> Ap
         priority: task.summary.priority,
         branch: task.summary.branch.clone(),
         depends_on: tasks::normalize_deps(&task.depends_on),
+        kind: task.summary.kind.clone(),
+        spec_ref: task.summary.spec_ref.clone(),
     };
-    let new = ValidTask { title, description, acceptance, project_id: project, priority, branch, depends_on: deps };
-    // Spécification (contenu du prompt des agents) modifiée par un agent :
-    // nouvelle validation humaine si la tâche attendait en todo.
-    let spec_changed = new.title != old.title || new.description != old.description || new.acceptance != old.acceptance;
+    let new = ValidTask {
+        title,
+        description,
+        acceptance,
+        project_id: project,
+        priority,
+        branch,
+        depends_on: deps,
+        kind,
+        spec_ref,
+    };
+    // Spécification (contenu du prompt des agents : texte, type, spec
+    // rattachée) modifiée par un agent : nouvelle validation humaine si la
+    // tâche attendait en todo.
+    let spec_changed = new.title != old.title
+        || new.description != old.description
+        || new.acceptance != old.acceptance
+        || new.kind != old.kind
+        || new.spec_ref != old.spec_ref;
     let revalidate = spec_changed && workflow::agent_spec_edit_needs_validation(conn, actor, id)?;
     if !tasks::apply_task_changes(conn, actor, id, &old, &new)? {
         return Ok(task);
@@ -260,6 +286,14 @@ pub fn op_release(conn: &Connection, actor: &Actor, id: i64, r: &Release) -> Api
 pub fn op_move(conn: &Connection, actor: &Actor, id: i64, m: &MoveTask) -> ApiResult<TaskDetail> {
     check_note(m.note.as_deref())?;
     workflow::move_task(conn, actor, id, &m.status, m.note.as_deref())?;
+    op_get_task(conn, actor, id)
+}
+
+/// Question bloquante d'un agent sur la tâche qu'il détient : elle repart
+/// en todo et attend la réponse d'un humain (voir `workflow::ask_question`).
+pub fn op_ask(conn: &Connection, actor: &Actor, id: i64, q: &Question) -> ApiResult<TaskDetail> {
+    check_note(Some(&q.body))?;
+    workflow::ask_question(conn, actor, id, &q.body)?;
     op_get_task(conn, actor, id)
 }
 
@@ -396,6 +430,15 @@ pub async fn move_task(
     Ok(Json(op_move(&*state.conn()?, &actor, id, &m)?))
 }
 
+pub async fn ask_question(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<i64>,
+    Json(q): Json<Question>,
+) -> ApiResult<Json<TaskDetail>> {
+    Ok(Json(op_ask(&*state.conn()?, &actor, id, &q)?))
+}
+
 pub async fn add_comment(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -453,7 +496,7 @@ mod tests {
     }
 
     fn agent(name: &str) -> Actor {
-        let user = CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() };
+        let user = CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, to_answer: 0, csrf: String::new() };
         Actor::Agent { user, token: name.into() }
     }
 
@@ -509,7 +552,7 @@ mod tests {
     }
 
     fn human() -> Actor {
-        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() })
+        Actor::Human(CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, to_answer: 0, csrf: String::new() })
     }
 
     fn approved_sha(conn: &Connection, id: i64) -> String {

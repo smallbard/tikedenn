@@ -32,6 +32,9 @@ pub struct Project {
     /// (projet réservé aux humains).
     #[serde(default)]
     pub agent: String,
+    /// Dossier des specs dans le dépôt (vide = `specs`).
+    #[serde(default)]
+    pub spec_dir: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -52,6 +55,21 @@ pub struct TaskSummary {
     /// Dépendances pas encore terminées (la tâche est bloquée tant qu'il en reste).
     pub blocked_by: Vec<i64>,
     pub updated_at: String,
+    /// Nature de la tâche : implement, specify, plan ou breakdown.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// Dossier de la spec dans le dépôt du projet (`specs/001-export-csv`),
+    /// vide si la tâche n'est pas rattachée à une spec.
+    #[serde(default)]
+    pub spec_ref: String,
+    /// Un agent a posé une question : aucun agent ne reprend la tâche tant
+    /// qu'un humain n'y a pas répondu.
+    #[serde(default)]
+    pub awaiting_answer: bool,
+}
+
+fn default_kind() -> String {
+    crate::DEFAULT_KIND.to_string()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -113,6 +131,12 @@ pub struct CreateTask {
     /// Ids des tâches dont celle-ci dépend (bloquent sa prise en charge).
     #[serde(default)]
     pub depends_on: Vec<i64>,
+    /// implement (défaut), specify, plan ou breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Dossier de la spec dans le dépôt du projet.
+    #[serde(default)]
+    pub spec_ref: String,
 }
 
 /// Modification partielle d'une tâche : seuls les champs présents changent.
@@ -134,6 +158,11 @@ pub struct PatchTask {
     /// Remplace toutes les dépendances (liste vide = aucune).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depends_on: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Dossier de la spec ; vide = aucune.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_ref: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -150,6 +179,13 @@ pub struct NewComment {
     /// « comment » (défaut), « report » ou « deploy ».
     #[serde(default)]
     pub kind: Option<String>,
+}
+
+/// Question bloquante d'un agent sur sa tâche : la tâche repart en todo et
+/// attend la réponse d'un humain.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Question {
+    pub body: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

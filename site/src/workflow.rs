@@ -99,6 +99,10 @@ struct TaskState {
     /// Agent du projet de la tâche ('' sans projet).
     project_agent: String,
     blocked_by: Vec<i64>,
+    /// Type de la tâche (implement, specify, plan, breakdown).
+    kind: String,
+    /// Question d'un agent en attente d'une réponse humaine.
+    awaiting_answer: bool,
 }
 
 /// Ordre d'arrivée d'une tâche dans son état actuel (alias `t`) : id de son
@@ -134,11 +138,13 @@ pub fn check_may_write(conn: &Connection, actor: &Actor, id: i64) -> WfResult {
 
 fn task_state(conn: &Connection, id: i64) -> WfResult<TaskState> {
     let sql = format!(
-        "SELECT t.status, t.title, t.claimed_by, {CLAIM_ACTIVE_SQL}, COALESCE(p.agent, '')
+        "SELECT t.status, t.title, t.claimed_by, {CLAIM_ACTIVE_SQL}, COALESCE(p.agent, ''), t.kind, t.awaiting_answer
          FROM tasks t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = ?1"
     );
-    let (status, title, claimed_by, claim_active, project_agent) = conn
-        .query_row(&sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+    let (status, title, claimed_by, claim_active, project_agent, kind, awaiting_answer) = conn
+        .query_row(&sql, [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
         .optional()?
         .ok_or(WfError::NotFound)?;
     Ok(TaskState {
@@ -148,6 +154,8 @@ fn task_state(conn: &Connection, id: i64) -> WfResult<TaskState> {
         claim_active,
         project_agent,
         blocked_by: blocked_by(conn, id)?,
+        kind,
+        awaiting_answer,
     })
 }
 
@@ -232,6 +240,77 @@ pub fn back_to_draft(conn: &Connection, actor: &Actor, id: i64) -> WfResult {
     )?;
     Ok(())
 }
+
+pub const AWAITING_ANSWER_MESSAGE: &str =
+    "An agent asked a question on this task: it waits for a human answer before an agent takes it again.";
+
+/// Question bloquante d'un agent sur la tâche qu'il détient (en cours) :
+/// consignée au journal (`question`), la tâche repart en todo, libérée, et
+/// aucun agent ne la reprend avant la réponse d'un humain
+/// (`answer_question`). L'humain est notifié. Réservé aux agents : un
+/// humain commente simplement.
+pub fn ask_question(conn: &Connection, actor: &Actor, id: i64, body: &str) -> WfResult {
+    let st = crate::db::atomic(conn, |conn| ask_question_tx(conn, actor, id, body))?;
+    notify::send(
+        &format!("Question: #{id} {}", st.title),
+        &format!("{}: {}", actor.claimer(), body.trim()),
+        &format!("/tasks/{id}/edit"),
+    );
+    Ok(())
+}
+
+fn ask_question_tx(conn: &Connection, actor: &Actor, id: i64, body: &str) -> WfResult<TaskState> {
+    if !actor.is_agent() {
+        return Err(WfError::Forbidden("Only an agent asks questions; humans comment.".into()));
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(WfError::Invalid("Empty question.".into()));
+    }
+    let st = task_state(conn, id)?;
+    check_agent_allowed(actor, &st)?;
+    if st.status != "progress" || st.claimed_by != actor.claimer() {
+        return Err(WfError::Conflict(
+            "An agent can only ask a question on a task in progress that it holds (claim it first).".into(),
+        ));
+    }
+    log(conn, id, actor, "question", body)?;
+    set_status_if_unchanged(conn, actor, id, &st, "todo", "")?;
+    conn.execute("UPDATE tasks SET awaiting_answer = 1 WHERE id = ?1", [id])?;
+    log(conn, id, actor, "move", "progress → todo")?;
+    Ok(st)
+}
+
+/// Réponse d'un humain à la question en attente : consignée au journal
+/// (`answer`, transmise au prompt du prochain agent), la tâche redevient
+/// disponible pour les agents.
+pub fn answer_question(conn: &Connection, actor: &Actor, id: i64, body: &str) -> WfResult {
+    if actor.is_agent() {
+        return Err(WfError::Forbidden("Only a human can answer an agent's question.".into()));
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(WfError::Invalid("Empty answer.".into()));
+    }
+    crate::db::atomic(conn, |conn| {
+        let changed = conn.execute(
+            "UPDATE tasks SET awaiting_answer = 0, updated_at = datetime('now') WHERE id = ?1 AND awaiting_answer = 1",
+            [id],
+        )?;
+        if changed == 0 {
+            task_state(conn, id)?;
+            return Err(WfError::Conflict("No question is waiting for an answer on this task.".into()));
+        }
+        log(conn, id, actor, "answer", body)?;
+        Ok(())
+    })
+}
+
+/// Nombre de tâches dont une question attend une réponse (badge de la
+/// navigation) : celles qu'un agent pourrait reprendre ensuite (draft ou
+/// todo ; ailleurs, le drapeau ne bloque rien).
+pub const AWAITING_ANSWER_SQL: &str =
+    "SELECT COUNT(*) FROM tasks WHERE awaiting_answer = 1 AND status IN ('draft', 'todo')";
 
 fn blocked_message(ids: &[i64]) -> String {
     let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
@@ -380,14 +459,18 @@ pub fn approve(
 }
 
 fn approve_tx(conn: &Connection, actor: &Actor, id: i64, sha: Option<&str>, comment: &str, expect: &str) -> WfResult {
-    if task_state(conn, id)?.status == "deploy" {
+    let st = task_state(conn, id)?;
+    if st.status == "deploy" {
         return Err(WfError::Conflict("The task is already approved.".into()));
     }
     let sha = sha.unwrap_or("");
     if !sha.is_empty() && !is_full_sha(sha) {
         return Err(WfError::Invalid(format!("Invalid commit '{sha}'.")));
     }
-    transition(conn, actor, id, "deploy", None, sha, Some(expect))?;
+    // Un découpage sans branche a produit des tâches, rien à merger ni à
+    // publier : l'approbation le termine.
+    let to = if st.kind == "breakdown" && sha.is_empty() { "done" } else { "deploy" };
+    transition(conn, actor, id, to, None, sha, Some(expect))?;
     let what = if sha.is_empty() { "Approved (no branch)".to_string() } else { format!("Approved commit `{sha}`") };
     let comment = comment.trim();
     let text = if comment.is_empty() { what } else { format!("{what}: {comment}") };
@@ -459,6 +542,9 @@ fn transition_tx(
         }
         if to == "progress" && !st.blocked_by.is_empty() {
             return Err(WfError::Conflict(blocked_message(&st.blocked_by)));
+        }
+        if st.status == "todo" && to == "progress" && st.awaiting_answer {
+            return Err(WfError::Conflict(AWAITING_ANSWER_MESSAGE.into()));
         }
         // Même règle que `claim` : pendant la suspension, un agent ne prend
         // pas de nouvelle tâche (une tâche déjà en cours reste à lui).
@@ -580,6 +666,9 @@ fn claim_tx(conn: &Connection, actor: &Actor, id: i64, ttl: Option<i64>, expect:
     if st.status == "todo" && actor.is_agent() && suspension(conn)?.is_some() {
         return Err(WfError::Conflict(SUSPENDED_MESSAGE.into()));
     }
+    if st.status == "todo" && actor.is_agent() && st.awaiting_answer {
+        return Err(WfError::Conflict(AWAITING_ANSWER_MESSAGE.into()));
+    }
     let ttl = clamp_ttl(ttl);
     let to = if st.status == "todo" { "progress" } else { st.status.as_str() };
     // Condition répétée dans l'UPDATE : deux agents concurrents ne peuvent
@@ -680,7 +769,7 @@ pub fn claim_next(
     };
     let sql = format!(
         "SELECT t.id FROM tasks t
-         WHERE {status_cond} {project_cond} AND NOT {CLAIM_ACTIVE_SQL}
+         WHERE {status_cond} {project_cond} AND NOT {CLAIM_ACTIVE_SQL} AND t.awaiting_answer = 0
            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = t.project_id AND p.agent = '{NO_AGENT}')
            AND NOT EXISTS (SELECT 1 FROM task_deps d JOIN tasks o ON o.id = d.depends_on
                            WHERE d.task_id = t.id AND o.status != 'done')
@@ -720,7 +809,7 @@ mod tests {
     }
 
     fn user() -> CurrentUser {
-        CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, csrf: String::new() }
+        CurrentUser { id: 1, username: "olivier".into(), is_admin: false, to_review: 0, to_answer: 0, csrf: String::new() }
     }
 
     fn agent(name: &str) -> Actor {
@@ -755,6 +844,67 @@ mod tests {
         assert!(claim(&conn, &Actor::Human(user()), 1, None, None).unwrap());
         resume_agents(&conn).unwrap();
         assert!(suspension(&conn).unwrap().is_none());
+    }
+
+    fn log_kinds(conn: &Connection, id: i64) -> Vec<String> {
+        conn.prepare("SELECT kind FROM task_log WHERE task_id = ?1 ORDER BY id")
+            .unwrap()
+            .query_map([id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn awaiting(conn: &Connection) -> i64 {
+        conn.query_row(AWAITING_ANSWER_SQL, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_question_parks_the_task_until_a_human_answers() {
+        let conn = setup();
+        let (a, b, human) = (agent("claude"), agent("pi"), Actor::Human(user()));
+        assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(2));
+        // Seul le détenteur d'une tâche en cours pose une question.
+        assert!(matches!(ask_question(&conn, &b, 2, "Which API?"), Err(WfError::Conflict(_))));
+        assert!(matches!(ask_question(&conn, &a, 1, "Which API?"), Err(WfError::Conflict(_))));
+        assert!(matches!(ask_question(&conn, &human, 2, "Which API?"), Err(WfError::Forbidden(_))));
+        assert!(matches!(ask_question(&conn, &a, 2, "  "), Err(WfError::Invalid(_))));
+        ask_question(&conn, &a, 2, "Which API: v1 or v2?").unwrap();
+        assert_eq!(status(&conn, 2), "todo");
+        let claimed: String = conn.query_row("SELECT claimed_by FROM tasks WHERE id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(claimed, "");
+        assert_eq!(log_kinds(&conn, 2)[2..], ["question", "move"]);
+        assert_eq!(awaiting(&conn), 1);
+        // Aucun agent ne la reprend : claim_next passe à la suivante.
+        assert_eq!(claim_next(&conn, &b, &[], "todo", None).unwrap(), Some(1));
+        assert!(matches!(claim(&conn, &a, 2, None, None), Err(WfError::Conflict(m)) if m == AWAITING_ANSWER_MESSAGE));
+        assert!(matches!(move_task(&conn, &a, 2, "progress", None), Err(WfError::Conflict(m)) if m == AWAITING_ANSWER_MESSAGE));
+        // Réponse : humain seulement, une fois.
+        assert!(matches!(answer_question(&conn, &a, 2, "v2"), Err(WfError::Forbidden(_))));
+        assert!(matches!(answer_question(&conn, &human, 1, "v2"), Err(WfError::Conflict(_))));
+        assert!(matches!(answer_question(&conn, &human, 99, "v2"), Err(WfError::NotFound)));
+        answer_question(&conn, &human, 2, "Use v2.").unwrap();
+        assert!(matches!(answer_question(&conn, &human, 2, "again"), Err(WfError::Conflict(_))));
+        assert_eq!(awaiting(&conn), 0);
+        assert_eq!(log_kinds(&conn, 2).last().unwrap(), "answer");
+        assert_eq!(claim_next(&conn, &a, &[], "todo", None).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn approving_a_breakdown_without_branch_finishes_it() {
+        let conn = setup();
+        let human = Actor::Human(user());
+        conn.execute_batch(
+            "INSERT INTO tasks (user_id, title, status, kind, spec_ref) VALUES
+                (1, 'split', 'review', 'breakdown', 'specs/001-a'),
+                (1, 'plan', 'review', 'plan', 'specs/001-a');",
+        )
+        .unwrap();
+        approve(&conn, &human, 4, None, "", "review").unwrap();
+        assert_eq!(status(&conn, 4), "done");
+        // Une autre tâche sans branche passe en deploy comme avant.
+        approve(&conn, &human, 5, None, "", "review").unwrap();
+        assert_eq!(status(&conn, 5), "deploy");
     }
 
     #[test]

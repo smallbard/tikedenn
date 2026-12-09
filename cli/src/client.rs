@@ -137,6 +137,12 @@ impl Client {
         self.send("POST", &format!("/tasks/{id}/move"), &m)
     }
 
+    /// Question bloquante sur une tâche détenue : elle repart en todo et
+    /// attend la réponse d'un humain.
+    pub fn ask(&self, id: i64, question: &str) -> Result<TaskDetail> {
+        self.send("POST", &format!("/tasks/{id}/question"), &Question { body: question.into() })
+    }
+
     pub fn comment(&self, id: i64, body: &str, kind: &str) -> Result<()> {
         let c = NewComment { body: body.into(), kind: Some(kind.into()) };
         Self::check(self.request("POST", &format!("/tasks/{id}/comments")).send_json(c))?;

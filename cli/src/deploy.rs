@@ -217,6 +217,11 @@ fn merge_push_publish(
         format!("Merged `{branch}` into `{base}` ({head}) and pushed.")
     };
     let name = project.publish_name.trim();
+    // Une tâche specify / plan ne change que des documents de spec : rien à publier.
+    if tikedenn_common::kind_is_docs_only(&task.summary.kind) && !name.is_empty() {
+        summary.push_str(&format!(" Not published: a {} task only changes spec documents.", task.summary.kind));
+        return Ok(summary);
+    }
     if !name.is_empty() && !dry_run {
         // Publication depuis le worktree de déploiement, au commit poussé : le
         // clone de l'utilisateur n'est jamais touché (il peut porter des
@@ -398,6 +403,7 @@ mod tests {
             default_branch: base.into(),
             publish_name: publish_name.into(),
             agent: String::new(),
+            spec_dir: String::new(),
         }
     }
 

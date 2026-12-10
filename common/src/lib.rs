@@ -94,6 +94,9 @@ pub fn is_valid_repo_path(s: &str) -> bool {
 pub fn requirement_ids(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let bytes = text.as_bytes();
+    // Lettres et chiffres ASCII seulement : tranches d'octets (i peut tomber
+    // au milieu d'un caractère multi-octets, `text[i..]` paniquerait).
+    let ascii = |a: usize, b: usize| String::from_utf8_lossy(&bytes[a..b]).into_owned();
     let mut i = 0;
     while i < bytes.len() {
         // Début de mot seulement (pas de « XFR-001 »).
@@ -102,7 +105,7 @@ pub fn requirement_ids(text: &str) -> Vec<String> {
             continue;
         }
         let letters_end = (i..bytes.len()).find(|&j| !bytes[j].is_ascii_alphabetic()).unwrap_or(bytes.len());
-        let prefix = text[i..letters_end].to_ascii_uppercase();
+        let prefix = ascii(i, letters_end).to_ascii_uppercase();
         let mut j = letters_end;
         let dash = j < bytes.len() && bytes[j] == b'-';
         let known = match prefix.as_str() {
@@ -121,9 +124,9 @@ pub fn requirement_ids(text: &str) -> Vec<String> {
         let word_ends = digits_end == bytes.len() || !(bytes[digits_end].is_ascii_alphanumeric() || bytes[digits_end] == b'_');
         if digits_end > j && digits_end - j <= 6 && word_ends {
             let id = if prefix == "US" {
-                format!("US{}", text[j..digits_end].parse::<u32>().unwrap_or(0))
+                format!("US{}", ascii(j, digits_end).parse::<u32>().unwrap_or(0))
             } else {
-                format!("{prefix}-{}", &text[j..digits_end])
+                format!("{prefix}-{}", ascii(j, digits_end))
             };
             if !out.contains(&id) {
                 out.push(id);
@@ -246,6 +249,8 @@ mod tests {
                     Not: XFR-001, FR-, FR-1234567, USB, US1a, FR001, MYUS1.";
         assert_eq!(requirement_ids(text), ["FR-001", "FR-002", "SC-010", "US1", "US2", "NFR-3", "REQ-7"]);
         assert!(requirement_ids("").is_empty());
+        // Texte non ASCII (spec rédigée en chinois, accents) : pas de panique.
+        assert_eq!(requirement_ids("提示词 FR-001：版本 é US3 ü"), ["FR-001", "US3"]);
         assert_eq!(requirement_ids("US01 and US1"), ["US1"]);
     }
 
